@@ -266,46 +266,277 @@ pub mod f {
     }
 }
 
-/// `g` gateway: declared links that copy outside calendars into ours and
-/// ours out. Emits `cal.sync.ran`.
+/// `g` gateway: connections to outside calendar accounts and the pairs of
+/// calendars they keep the same, both ways. Emits `cal.sync.ran`.
+///
+/// Nothing runs until the person confirms what a connection would do: a
+/// connection is proposed from discovery, `confirm` shows a [`Preview`] and
+/// only `execute` of that preview makes it live. Stop removes nothing
+/// anywhere; it only stops runs. Resume goes through a preview too.
+///
+/// `person` is the contract's [`PersonId`]. A sign-in knows the directory
+/// (LLDAP) user name; the person is the [`Member`](super::u::Member) of slot `u`
+/// whose `account` is `External { system: "directory", kind: "user",
+/// value: <user name> }`. No other mapping is kept: the gateway never
+/// stores the user name.
+///
+/// Rules (contract-tested, `contract::gateway`):
+/// * a connection is unique per (person, provider, login), a pair per
+///   (connection, ours) and per `theirs` (`conflict`); our calendar is the
+///   person's own (`invalid`);
+/// * nothing runs before `execute`: until then a connection stays
+///   `proposed`, its pairs `proposed`, and `run` is a `conflict`;
+/// * a pair is `live` only under a live connection; `stop` and `stop_all`
+///   stop the connection (proposed ones too) and every live and held pair,
+///   void every preview of it, run nothing more, and remove no
+///   calendar and no event; stopping a stopped connection changes nothing;
+/// * `resume` of a stopped connection, or of one with held pairs, returns
+///   a preview, and the pairs go live only when it is executed;
+/// * a declared pair cannot be ticked (`not_allowed`); a tick off puts the
+///   pair `off`; a tick both puts an `off` pair back to its connection's
+///   state;
+/// * a run that would remove more events on our side than the person's
+///   [`Limit`] puts that pair in `held` and executes none of its operations;
+/// * every executed operation is one [`Activity`] row, in order.
 pub mod g {
     use super::*;
 
-    /// A calendar on either side of a link.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    /// Whose service a connection is to.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[serde(rename_all = "lowercase")]
-    pub enum CalendarRef {
-        Ours(CalendarId),
-        /// A provider's calendar, by the provider's id.
-        Outside(External),
+    pub enum Provider {
+        Icloud,
+        Fastmail,
+        Caldav,
+        Google,
+        Microsoft,
     }
 
-    /// What a copy carries besides the time.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct Carries {
-        pub title: bool,
-        pub description: bool,
-        pub location: bool,
+    #[serde(rename_all = "lowercase")]
+    pub enum ConnectionState {
+        Proposed,
+        Live,
+        Stopped,
     }
 
-    /// One direction of copying: every event of `from` appears in `to`.
+    /// An account at an outside provider.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct SyncLink {
-        pub from: CalendarRef,
-        pub to: CalendarRef,
-        pub carries: Carries,
+    pub struct Connection {
+        pub id: ConnectionId,
+        pub person: PersonId,
+        pub provider: Provider,
+        /// The login at the provider (unique per person and provider).
+        pub login: String,
+        pub state: ConnectionState,
+        /// Where the secret is kept; never the secret itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub credential: Option<External>,
     }
 
-    /// Rules (contract-tested): `set_links` replaces the owner's whole list;
-    /// a destination may not also be a source (no copy of a copy) and a
-    /// link may not point at itself (`invalid`).
+    /// What the person chose for a pair.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum Direction {
+        /// New things flow both ways.
+        Both,
+        Off,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum Origin {
+        /// Computed from discovery, not yet chosen.
+        Proposed,
+        /// Chosen by the person.
+        Ticked,
+        /// Set by a declaration; the person cannot change it.
+        Declared,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum PairState {
+        Proposed,
+        Live,
+        Stopped,
+        /// A run wanted to remove more than the limit allows and waits for
+        /// the person (`resume`).
+        Held,
+        Off,
+    }
+
+    /// One of our calendars kept the same as one of theirs.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Pair {
+        pub id: PairId,
+        pub connection: ConnectionId,
+        pub ours: CalendarId,
+        pub theirs: External,
+        pub direction: Direction,
+        pub origin: Origin,
+        pub state: PairState,
+        /// Why, for a declared pair; shown to the person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub why: Option<String>,
+    }
+
+    /// Which way an operation travels.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum Flow {
+        /// To us.
+        In,
+        /// To them.
+        Out,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum Op {
+        Add,
+        Change,
+        Remove,
+        /// Both sides changed. In a [`Planned`] the flow is the way the
+        /// winning copy travels; the other side loses and its text goes
+        /// into `detail`.
+        Conflict,
+        /// Only in an [`Activity`]: an item the run could not copy.
+        Error,
+    }
+
+    /// One operation a run would do, from the engine's plan.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Planned {
+        pub pair: PairId,
+        pub uid: String,
+        pub flow: Flow,
+        pub op: Op,
+        pub title: String,
+        pub detail: String,
+    }
+
+    /// What `confirm` or `resume` would do, shown before it does anything.
+    /// Per direction: the operations with the flow `in` and with `out`;
+    /// the losers are the `conflict` operations.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Preview {
+        pub id: PreviewId,
+        pub connection: ConnectionId,
+        pub operations: Vec<Planned>,
+    }
+
+    /// One row of what went through: the traffic.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Activity {
+        pub id: ActivityId,
+        pub at: Instant,
+        pub run: RunId,
+        pub pair: PairId,
+        pub uid: String,
+        pub flow: Flow,
+        pub op: Op,
+        pub title: String,
+        pub detail: String,
+    }
+
+    /// The person's own bound on removals on our side in one run.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Limit {
+        /// More removals than this in one run, for one pair, hold the pair.
+        pub removals: u32,
+    }
+
+    impl Default for Limit {
+        fn default() -> Self {
+            Limit { removals: 10 }
+        }
+    }
+
+    /// A calendar of theirs found by discovery, with the calendar of ours
+    /// it is to be kept the same as (existing, the person's own; matching
+    /// by name or creating an empty one is the caller's step).
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Candidate {
+        pub ours: CalendarId,
+        pub theirs: External,
+    }
+
     pub trait Gateway: Send + Sync {
-        fn links(&self, owner: &PersonId) -> impl Future<Output = Result<Vec<SyncLink>>> + Send;
-        fn set_links(
+        fn connections(
+            &self,
+            person: &PersonId,
+        ) -> impl Future<Output = Result<Vec<Connection>>> + Send;
+        fn pairs(&self, person: &PersonId) -> impl Future<Output = Result<Vec<Pair>>> + Send;
+        /// A new connection, `proposed`, with one proposed pair (direction
+        /// `both`) per candidate. Runs nothing.
+        fn propose(
             &self,
             cx: &Context,
-            owner: &PersonId,
-            links: Vec<SyncLink>,
+            person: &PersonId,
+            provider: Provider,
+            login: &str,
+            credential: Option<External>,
+            candidates: Vec<Candidate>,
+        ) -> impl Future<Output = Result<Connection>> + Send;
+        /// What the first run would do; the connection stays `proposed`.
+        fn confirm(
+            &self,
+            cx: &Context,
+            connection: &ConnectionId,
+        ) -> impl Future<Output = Result<Preview>> + Send;
+        /// Does what the preview shows (once): the connection goes `live`,
+        /// its proposed pairs go `live`. Returns the rows of the run.
+        fn execute(
+            &self,
+            cx: &Context,
+            preview: &PreviewId,
+        ) -> impl Future<Output = Result<Vec<Activity>>> + Send;
+        fn stop(
+            &self,
+            cx: &Context,
+            connection: &ConnectionId,
+        ) -> impl Future<Output = Result<Connection>> + Send;
+        /// Stops every connection of the person.
+        fn stop_all(
+            &self,
+            cx: &Context,
+            person: &PersonId,
+        ) -> impl Future<Output = Result<Vec<Connection>>> + Send;
+        /// What returning to `live` would do; nothing changes until
+        /// `execute`.
+        fn resume(
+            &self,
+            cx: &Context,
+            connection: &ConnectionId,
+        ) -> impl Future<Output = Result<Preview>> + Send;
+        fn tick(
+            &self,
+            cx: &Context,
+            pair: &PairId,
+            direction: Direction,
+        ) -> impl Future<Output = Result<Pair>> + Send;
+        /// One run of a live connection (timer, tick): executes its plan
+        /// for live pairs and holds a pair beyond the person's limit.
+        fn run(
+            &self,
+            cx: &Context,
+            connection: &ConnectionId,
+        ) -> impl Future<Output = Result<Vec<Activity>>> + Send;
+        /// The person's rows after the given one (all if none), oldest
+        /// first.
+        fn activity(
+            &self,
+            person: &PersonId,
+            after: Option<&ActivityId>,
+            limit: usize,
+        ) -> impl Future<Output = Result<Vec<Activity>>> + Send;
+        fn limit(&self, person: &PersonId) -> impl Future<Output = Result<Limit>> + Send;
+        fn set_limit(
+            &self,
+            cx: &Context,
+            person: &PersonId,
+            limit: Limit,
         ) -> impl Future<Output = Result<()>> + Send;
     }
 }

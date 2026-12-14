@@ -139,7 +139,9 @@ impl Slot {
                 "Every change that matters to another system is published as a change event."
             }
             Slot::F => "Working hours, free and busy time, and finding a common free time.",
-            Slot::G => "Outside calendars are copied into ours and ours out, by declared links.",
+            Slot::G => {
+                "Outside calendars are kept the same as ours, both ways, through connections the person confirms, ticks, stops and watches."
+            }
             Slot::H => "Other families' events arrive here and are handled once each.",
             Slot::I => "Calendars from files, feeds and old systems come in.",
             Slot::J => "Our own lasting record of the changes that matter, in our format.",

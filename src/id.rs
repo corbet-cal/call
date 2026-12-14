@@ -17,6 +17,10 @@ pub mod kind {
     crate::kind!(Offer, "offer");
     crate::kind!(Invitation, "invitation");
     crate::kind!(Reminder, "reminder");
+    crate::kind!(Connection, "connection");
+    crate::kind!(Pair, "pair");
+    crate::kind!(Activity, "activity");
+    crate::kind!(Preview, "preview");
 }
 
 pub type CalendarId = Id<kind::Calendar>;
@@ -26,3 +30,7 @@ pub type BookingId = Id<kind::Booking>;
 pub type OfferId = Id<kind::Offer>;
 pub type InvitationId = Id<kind::Invitation>;
 pub type ReminderId = Id<kind::Reminder>;
+pub type ConnectionId = Id<kind::Connection>;
+pub type PairId = Id<kind::Pair>;
+pub type ActivityId = Id<kind::Activity>;
+pub type PreviewId = Id<kind::Preview>;

@@ -29,7 +29,10 @@ use crate::slots::b::{BookingRequest, Bookings, PlaceGrant, PlaceProvider, Place
 use crate::slots::c::{Check, Outcome};
 use crate::slots::e::Outbox;
 use crate::slots::f::Availability;
-use crate::slots::g::{CalendarRef, Gateway, SyncLink};
+use crate::slots::g::{
+    Activity, Candidate, Connection, ConnectionState, Direction, Flow, Gateway, Limit, Op, Origin,
+    Pair, PairState, Planned, Preview as SyncPreview, Provider,
+};
 use crate::slots::j::Journal;
 use crate::slots::k::{Credential, Keys};
 use crate::slots::n::{NewReminder, Reminders};
@@ -44,7 +47,7 @@ use crate::{CONTRACT_MAJOR, Result};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 
 const DAY: i64 = 86_400_000;
@@ -160,7 +163,13 @@ struct Inner {
     bookings: BTreeMap<BookingId, Booking>,
     reminders: BTreeMap<ReminderId, Pending>,
     shares: Vec<Share>,
-    links: BTreeMap<PersonId, Vec<SyncLink>>,
+    connections: BTreeMap<ConnectionId, Connection>,
+    pairs: BTreeMap<PairId, Pair>,
+    sync_previews: BTreeMap<PreviewId, SyncPreview>,
+    /// What the engine would do next, per connection (seeded by tests).
+    plans: BTreeMap<ConnectionId, Vec<Planned>>,
+    activity: Vec<Activity>,
+    limits: BTreeMap<PersonId, Limit>,
     sent: Vec<Invitation>,
     credentials: BTreeMap<PersonId, Vec<Credential>>,
     approvals: BTreeMap<ApprovalId, Approval>,
@@ -1140,37 +1149,375 @@ impl<P: PlaceProvider, M: MailSend> Journal for Memory<P, M> {
     }
 }
 
-impl<P: PlaceProvider, M: MailSend> Gateway for Memory<P, M> {
-    async fn links(&self, owner: &PersonId) -> Result<Vec<SyncLink>> {
-        Ok(self.lock().links.get(owner).cloned().unwrap_or_default())
+impl Inner {
+    fn connection(&self, id: &ConnectionId) -> Result<&Connection> {
+        match self.connections.get(id) {
+            Some(c) => Ok(c),
+            None => nf("connection", id),
+        }
     }
 
-    async fn set_links(&self, cx: &Context, owner: &PersonId, links: Vec<SyncLink>) -> Result<()> {
+    /// Runs `ops` of a connection: only the operations of its live pairs
+    /// are executed (a pair beyond `limit` is held first).
+    fn run_ops(
+        &mut self,
+        cx: &Context,
+        connection: &ConnectionId,
+        ops: Vec<Planned>,
+        limit: Option<Limit>,
+    ) -> Result<Vec<Activity>> {
+        let person = self.connection(connection)?.person;
+        if let Some(limit) = limit {
+            for p in self.pairs.values_mut() {
+                let removals = ops
+                    .iter()
+                    .filter(|o| o.pair == p.id && o.op == Op::Remove && o.flow == Flow::In)
+                    .count();
+                if p.state == PairState::Live && removals > limit.removals as usize {
+                    p.state = PairState::Held;
+                }
+            }
+        }
+        let run = RunId::mint()?;
+        let at = self.now();
+        let mut rows = Vec::new();
+        for o in ops {
+            let live = self
+                .pairs
+                .get(&o.pair)
+                .is_some_and(|p| &p.connection == connection && p.state == PairState::Live);
+            if live {
+                rows.push(Activity {
+                    id: ActivityId::mint()?,
+                    at,
+                    run,
+                    pair: o.pair,
+                    uid: o.uid,
+                    flow: o.flow,
+                    op: o.op,
+                    title: o.title,
+                    detail: o.detail,
+                });
+            }
+        }
+        let copied = rows
+            .iter()
+            .filter(|r| matches!(r.op, Op::Add | Op::Change | Op::Remove))
+            .count() as u32;
+        self.emit(
+            cx,
+            Change::SyncRan {
+                owner: person,
+                ok: true,
+                copied,
+            },
+        )?;
+        self.activity.extend(rows.iter().cloned());
+        Ok(rows)
+    }
+
+    /// Stops a connection: its live and held pairs stop and every preview
+    /// of it is void. Nothing is removed anywhere.
+    fn stop(&mut self, id: &ConnectionId) -> Result<Connection> {
+        let c = self.connection(id)?.clone();
+        self.sync_previews.retain(|_, p| &p.connection != id);
+        if c.state == ConnectionState::Stopped {
+            return Ok(c);
+        }
+        for p in self.pairs.values_mut().filter(|p| &p.connection == id) {
+            if matches!(p.state, PairState::Live | PairState::Held) {
+                p.state = PairState::Stopped;
+            }
+        }
+        let c = self.connections.get_mut(id).expect("found above");
+        c.state = ConnectionState::Stopped;
+        Ok(c.clone())
+    }
+
+    fn preview(&mut self, id: &ConnectionId) -> Result<SyncPreview> {
+        let operations = self.plans.remove(id).unwrap_or_default();
+        let preview = SyncPreview {
+            id: PreviewId::mint()?,
+            connection: *id,
+            operations,
+        };
+        self.sync_previews.insert(preview.id, preview.clone());
+        Ok(preview)
+    }
+
+    fn has_held(&self, id: &ConnectionId) -> bool {
+        self.pairs
+            .values()
+            .any(|p| &p.connection == id && p.state == PairState::Held)
+    }
+}
+
+impl<P: PlaceProvider, M: MailSend> Gateway for Memory<P, M> {
+    async fn connections(&self, person: &PersonId) -> Result<Vec<Connection>> {
+        let i = self.lock();
+        Ok(i.connections
+            .values()
+            .filter(|c| &c.person == person)
+            .cloned()
+            .collect())
+    }
+
+    async fn pairs(&self, person: &PersonId) -> Result<Vec<Pair>> {
+        let i = self.lock();
+        Ok(i.pairs
+            .values()
+            .filter(|p| i.connections.get(&p.connection).map(|c| &c.person) == Some(person))
+            .cloned()
+            .collect())
+    }
+
+    async fn propose(
+        &self,
+        cx: &Context,
+        person: &PersonId,
+        provider: Provider,
+        login: &str,
+        credential: Option<External>,
+        candidates: Vec<Candidate>,
+    ) -> Result<Connection> {
         let mut i = self.lock();
-        let input = (owner, &links);
-        if let Some(()) = i.replay("cal.g.set_links", cx, &input)? {
+        let input = (person, provider, login, &credential, &candidates);
+        if let Some(c) = i.replay("cal.g.propose", cx, &input)? {
+            return Ok(c);
+        }
+        if login.trim().is_empty() {
+            return Err(Refusal::invalid("a connection needs a login"));
+        }
+        if let Some(c) = &credential {
+            c.check()?;
+        }
+        if i.connections
+            .values()
+            .any(|c| &c.person == person && c.provider == provider && c.login == login)
+        {
+            return Err(Refusal::conflict(format!(
+                "a connection for {login} at that provider exists"
+            )));
+        }
+        for (n, c) in candidates.iter().enumerate() {
+            c.theirs.check()?;
+            if i.calendars.get(&c.ours).map(|c| &c.owner) != Some(person) {
+                return Err(Refusal::invalid(format!(
+                    "calendar {} is not the person's",
+                    c.ours
+                )));
+            }
+            let again = candidates[..n]
+                .iter()
+                .any(|d| d.ours == c.ours || d.theirs == c.theirs);
+            if again || i.pairs.values().any(|p| p.theirs == c.theirs) {
+                return Err(Refusal::conflict("a pair per calendar of theirs and ours"));
+            }
+        }
+        let conn = Connection {
+            id: ConnectionId::mint()?,
+            person: *person,
+            provider,
+            login: login.to_owned(),
+            state: ConnectionState::Proposed,
+            credential: credential.clone(),
+        };
+        for c in candidates.iter().cloned() {
+            let pair = Pair {
+                id: PairId::mint()?,
+                connection: conn.id,
+                ours: c.ours,
+                theirs: c.theirs,
+                direction: Direction::Both,
+                origin: Origin::Proposed,
+                state: PairState::Proposed,
+                why: None,
+            };
+            i.pairs.insert(pair.id, pair);
+        }
+        i.connections.insert(conn.id, conn.clone());
+        i.remember("cal.g.propose", cx, &input, &conn);
+        Ok(conn)
+    }
+
+    async fn confirm(&self, cx: &Context, connection: &ConnectionId) -> Result<SyncPreview> {
+        let mut i = self.lock();
+        if let Some(p) = i.replay("cal.g.confirm", cx, connection)? {
+            return Ok(p);
+        }
+        if i.connection(connection)?.state != ConnectionState::Proposed {
+            return Err(Refusal::conflict("only a proposed connection is confirmed"));
+        }
+        let preview = i.preview(connection)?;
+        i.remember("cal.g.confirm", cx, connection, &preview);
+        Ok(preview)
+    }
+
+    async fn execute(&self, cx: &Context, preview: &PreviewId) -> Result<Vec<Activity>> {
+        let mut i = self.lock();
+        if let Some(rows) = i.replay("cal.g.execute", cx, preview)? {
+            return Ok(rows);
+        }
+        let Some(p) = i.sync_previews.remove(preview) else {
+            return nf("preview", preview);
+        };
+        let was = i.connection(&p.connection)?.state;
+        if was == ConnectionState::Live && !i.has_held(&p.connection) {
+            return Err(Refusal::conflict("the connection is live already"));
+        }
+        i.connections
+            .get_mut(&p.connection)
+            .expect("found above")
+            .state = ConnectionState::Live;
+        for pair in i
+            .pairs
+            .values_mut()
+            .filter(|x| x.connection == p.connection)
+        {
+            let from_proposal =
+                pair.state == PairState::Proposed && was == ConnectionState::Proposed;
+            if from_proposal || matches!(pair.state, PairState::Stopped | PairState::Held) {
+                pair.state = PairState::Live;
+            }
+        }
+        let rows = i.run_ops(cx, &p.connection, p.operations, None)?;
+        i.remember("cal.g.execute", cx, preview, &rows);
+        Ok(rows)
+    }
+
+    async fn stop(&self, cx: &Context, connection: &ConnectionId) -> Result<Connection> {
+        let mut i = self.lock();
+        if let Some(c) = i.replay("cal.g.stop", cx, connection)? {
+            return Ok(c);
+        }
+        let c = i.stop(connection)?;
+        i.remember("cal.g.stop", cx, connection, &c);
+        Ok(c)
+    }
+
+    async fn stop_all(&self, cx: &Context, person: &PersonId) -> Result<Vec<Connection>> {
+        let mut i = self.lock();
+        if let Some(c) = i.replay("cal.g.stop_all", cx, person)? {
+            return Ok(c);
+        }
+        let ids: Vec<ConnectionId> = i
+            .connections
+            .values()
+            .filter(|c| &c.person == person)
+            .map(|c| c.id)
+            .collect();
+        let mut stopped = Vec::new();
+        for id in &ids {
+            stopped.push(i.stop(id)?);
+        }
+        i.remember("cal.g.stop_all", cx, person, &stopped);
+        Ok(stopped)
+    }
+
+    async fn resume(&self, cx: &Context, connection: &ConnectionId) -> Result<SyncPreview> {
+        let mut i = self.lock();
+        if let Some(p) = i.replay("cal.g.resume", cx, connection)? {
+            return Ok(p);
+        }
+        let stopped = i.connection(connection)?.state == ConnectionState::Stopped;
+        if !stopped && !i.has_held(connection) {
+            return Err(Refusal::conflict(
+                "only a stopped connection or one with held pairs is resumed",
+            ));
+        }
+        let preview = i.preview(connection)?;
+        i.remember("cal.g.resume", cx, connection, &preview);
+        Ok(preview)
+    }
+
+    async fn tick(&self, cx: &Context, pair: &PairId, direction: Direction) -> Result<Pair> {
+        let mut i = self.lock();
+        let input = (pair, direction);
+        if let Some(p) = i.replay("cal.g.tick", cx, &input)? {
+            return Ok(p);
+        }
+        let Some(p) = i.pairs.get(pair) else {
+            return nf("pair", pair);
+        };
+        if p.origin == Origin::Declared {
+            return Err(Refusal::not_allowed(
+                "a declared pair cannot be changed in the page",
+            ));
+        }
+        let conn = i.connection(&p.connection)?.state;
+        let p = i.pairs.get_mut(pair).expect("found above");
+        p.direction = direction;
+        p.origin = Origin::Ticked;
+        p.state = match (direction, p.state) {
+            (Direction::Off, _) => PairState::Off,
+            (Direction::Both, PairState::Off | PairState::Proposed) => match conn {
+                ConnectionState::Proposed => PairState::Proposed,
+                ConnectionState::Live => PairState::Live,
+                ConnectionState::Stopped => PairState::Stopped,
+            },
+            (Direction::Both, state) => state,
+        };
+        let p = p.clone();
+        i.remember("cal.g.tick", cx, &input, &p);
+        Ok(p)
+    }
+
+    async fn run(&self, cx: &Context, connection: &ConnectionId) -> Result<Vec<Activity>> {
+        let mut i = self.lock();
+        if let Some(rows) = i.replay("cal.g.run", cx, connection)? {
+            return Ok(rows);
+        }
+        let c = i.connection(connection)?;
+        if c.state != ConnectionState::Live {
+            return Err(Refusal::conflict("only a live connection runs"));
+        }
+        let limit = i.limits.get(&c.person).copied().unwrap_or_default();
+        let ops = i.plans.remove(connection).unwrap_or_default();
+        let rows = i.run_ops(cx, connection, ops, Some(limit))?;
+        i.remember("cal.g.run", cx, connection, &rows);
+        Ok(rows)
+    }
+
+    async fn activity(
+        &self,
+        person: &PersonId,
+        after: Option<&ActivityId>,
+        limit: usize,
+    ) -> Result<Vec<Activity>> {
+        let i = self.lock();
+        let mine: Vec<&Activity> = i
+            .activity
+            .iter()
+            .filter(|a| {
+                i.pairs
+                    .get(&a.pair)
+                    .and_then(|p| i.connections.get(&p.connection))
+                    .map(|c| &c.person)
+                    == Some(person)
+            })
+            .collect();
+        let start = match after {
+            None => 0,
+            Some(id) => match mine.iter().position(|a| &a.id == id) {
+                Some(p) => p + 1,
+                None => return nf("activity", id),
+            },
+        };
+        Ok(mine.into_iter().skip(start).take(limit).cloned().collect())
+    }
+
+    async fn limit(&self, person: &PersonId) -> Result<Limit> {
+        Ok(self.lock().limits.get(person).copied().unwrap_or_default())
+    }
+
+    async fn set_limit(&self, cx: &Context, person: &PersonId, limit: Limit) -> Result<()> {
+        let mut i = self.lock();
+        let input = (person, limit);
+        if let Some(()) = i.replay("cal.g.set_limit", cx, &input)? {
             return Ok(());
         }
-        let sources: HashSet<&CalendarRef> = links.iter().map(|l| &l.from).collect();
-        for l in &links {
-            if l.from == l.to {
-                return Err(Refusal::invalid(
-                    "a link may not copy a calendar into itself",
-                ));
-            }
-            if sources.contains(&l.to) {
-                return Err(Refusal::invalid(
-                    "a destination may not also be a source (copy of a copy)",
-                ));
-            }
-            if let CalendarRef::Ours(c) = &l.from
-                && i.calendars.get(c).map(|c| &c.owner) != Some(owner)
-            {
-                return Err(Refusal::invalid(format!("calendar {c} is not the owner's")));
-            }
-        }
-        i.remember("cal.g.set_links", cx, &(owner, &links), &());
-        i.links.insert(*owner, links);
+        i.remember("cal.g.set_limit", cx, &input, &());
+        i.limits.insert(*person, limit);
         Ok(())
     }
 }
@@ -1608,6 +1955,42 @@ impl<P: PlaceProvider, M: MailSend> Seed for Memory<P, M> {
 
     fn emitted(&self) -> Vec<Envelope> {
         self.envelopes()
+    }
+
+    fn seed_plan(&self, connection: &ConnectionId, operations: Vec<Planned>) {
+        self.lock().plans.insert(*connection, operations);
+    }
+
+    fn seed_declared(
+        &self,
+        connection: &ConnectionId,
+        ours: CalendarId,
+        theirs: External,
+        direction: Direction,
+        why: &str,
+    ) -> Pair {
+        let mut i = self.lock();
+        let state = match (
+            direction,
+            i.connection(connection).expect("connection").state,
+        ) {
+            (Direction::Off, _) => PairState::Off,
+            (_, ConnectionState::Proposed) => PairState::Proposed,
+            (_, ConnectionState::Live) => PairState::Live,
+            (_, ConnectionState::Stopped) => PairState::Stopped,
+        };
+        let pair = Pair {
+            id: PairId::mint().expect("mint"),
+            connection: *connection,
+            ours,
+            theirs,
+            direction,
+            origin: Origin::Declared,
+            state,
+            why: Some(why.to_owned()),
+        };
+        i.pairs.insert(pair.id, pair.clone());
+        pair
     }
 
     fn advance_to(&self, now: Instant) -> Vec<Envelope> {

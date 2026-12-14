@@ -20,7 +20,10 @@ use crate::slots::b::{BookingRequest, Bookings};
 use crate::slots::c::Check;
 use crate::slots::e::Outbox;
 use crate::slots::f::Availability;
-use crate::slots::g::{CalendarRef, Carries, Gateway, SyncLink};
+use crate::slots::g::{
+    Candidate, ConnectionState, Direction, Flow, Gateway, Limit, Op, Origin, Pair, PairState,
+    Planned, Provider,
+};
 use crate::slots::h::{Intake, Receipt};
 use crate::slots::j::Journal;
 use crate::slots::n::{NewReminder, Reminders};
@@ -61,6 +64,18 @@ pub trait Seed {
     /// Adds a member with the address `<name>@example.org`.
     fn seed_member(&self, name: &str) -> PersonId;
     fn seed_meeting_type(&self, ty: TypeSeed) -> MeetingType;
+    /// What the engine would do on the next preview or run of a connection.
+    fn seed_plan(&self, connection: &ConnectionId, operations: Vec<Planned>);
+    /// A pair a declaration sets (`declared`, with its reason), under a
+    /// connection that exists.
+    fn seed_declared(
+        &self,
+        connection: &ConnectionId,
+        ours: CalendarId,
+        theirs: External,
+        direction: Direction,
+        why: &str,
+    ) -> Pair;
     /// Every envelope emitted so far, oldest first.
     fn emitted(&self) -> Vec<Envelope>;
     /// Moves the clock; returns the envelopes that became due.
@@ -539,58 +554,416 @@ pub async fn personal<S: PersonalData + Bookings + Availability + CalendarStore 
     );
 }
 
+async fn state<S: Gateway>(s: &S, person: &PersonId, id: &ConnectionId) -> ConnectionState {
+    let all = s.connections(person).await.expect("connections");
+    all.iter().find(|c| &c.id == id).expect("connection").state
+}
+
 /// Gateway (`g`).
 pub async fn gateway<S: Gateway + CalendarStore + Seed>(s: &S) {
+    fn find(pairs: &[Pair], theirs: &str) -> PairId {
+        pairs
+            .iter()
+            .find(|p| p.theirs.value == theirs)
+            .expect("pair")
+            .id
+    }
+    fn plan(pair: PairId, uid: &str, flow: Flow, op: Op) -> Planned {
+        Planned {
+            pair,
+            uid: uid.into(),
+            flow,
+            op,
+            title: format!("title of {uid}"),
+            detail: String::new(),
+        }
+    }
+    let them = |n: &str| External::new("caldav", "calendar", n).expect("external");
+    let secret = External::new("openbao", "secret", "icloud/linked").expect("external");
     let p = s.seed_member("linked");
-    let own = s
-        .create_calendar(&cx("g0"), &p, "own")
+    let q = s.seed_member("other");
+    let mut ours = Vec::new();
+    for (n, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        let c = s
+            .create_calendar(&cx(&format!("g0{n}")), &p, name)
+            .await
+            .expect("calendar");
+        ours.push(c.id);
+    }
+    let theirs_q = s
+        .create_calendar(&cx("g0q"), &q, "q")
         .await
-        .expect("calendar");
-    let copies = s
-        .create_calendar(&cx("g1"), &p, "copies")
-        .await
-        .expect("calendar");
-    let outside =
-        |n: &str| CalendarRef::Outside(External::new("caldav", "calendar", n).expect("external"));
-    let all = Carries {
-        title: true,
-        description: true,
-        location: true,
+        .expect("calendar")
+        .id;
+    let cand = |ours: CalendarId, n: &str| Candidate {
+        ours,
+        theirs: them(n),
     };
-    let link = |from, to| SyncLink {
-        from,
-        to,
-        carries: all,
-    };
-    let good = vec![
-        link(outside("phone"), CalendarRef::Ours(copies.id)),
-        link(CalendarRef::Ours(own.id), outside("ours")),
-    ];
-    s.set_links(&cx("g2"), &p, good.clone())
+
+    // propose: proposed connection, proposed pairs, a reference, no run
+    let conn = s
+        .propose(
+            &cx("g1"),
+            &p,
+            Provider::Icloud,
+            "linked@icloud.example",
+            Some(secret.clone()),
+            vec![cand(ours[0], "phone"), cand(ours[1], "work")],
+        )
         .await
-        .expect("set links");
-    assert_eq!(s.links(&p).await.expect("links"), good);
-    s.set_links(&cx("g3"), &p, good[..1].to_vec())
+        .expect("propose");
+    assert_eq!(conn.state, ConnectionState::Proposed);
+    assert_eq!(conn.credential, Some(secret.clone()), "a reference only");
+    let again = s
+        .propose(
+            &cx("g1"),
+            &p,
+            Provider::Icloud,
+            "linked@icloud.example",
+            Some(secret.clone()),
+            vec![cand(ours[0], "phone"), cand(ours[1], "work")],
+        )
         .await
-        .expect("replace");
+        .expect("same key, same answer");
+    assert_eq!(again, conn, "a repeated key acts once");
+    let pairs = s.pairs(&p).await.expect("pairs");
+    assert_eq!(pairs.len(), 2);
+    assert!(pairs.iter().all(|x| x.connection == conn.id
+        && x.direction == Direction::Both
+        && x.origin == Origin::Proposed
+        && x.state == PairState::Proposed
+        && x.why.is_none()));
     assert_eq!(
-        s.links(&p).await.expect("links").len(),
-        1,
-        "set_links replaces the list"
+        s.connections(&p).await.expect("connections"),
+        vec![conn.clone()]
     );
-    let echo = vec![
-        link(outside("phone"), CalendarRef::Ours(copies.id)),
-        link(CalendarRef::Ours(copies.id), outside("phone")),
-    ];
+    assert!(s.connections(&q).await.expect("connections").is_empty());
+    let (phone, work) = (find(&pairs, "phone"), find(&pairs, "work"));
+
+    // uniqueness: per (person, provider, login), (connection, ours), theirs
     assert_eq!(
-        code(s.set_links(&cx("g4"), &p, echo).await),
+        code(
+            s.propose(
+                &cx("g2"),
+                &p,
+                Provider::Icloud,
+                "linked@icloud.example",
+                None,
+                vec![]
+            )
+            .await
+        ),
+        Code::Conflict,
+        "a connection is unique per person, provider and login"
+    );
+    s.propose(
+        &cx("g3"),
+        &p,
+        Provider::Fastmail,
+        "linked@icloud.example",
+        None,
+        vec![],
+    )
+    .await
+    .expect("another provider is another connection");
+    assert_eq!(
+        code(
+            s.propose(
+                &cx("g4"),
+                &p,
+                Provider::Caldav,
+                "x",
+                None,
+                vec![cand(ours[2], "n1"), cand(ours[2], "n2")]
+            )
+            .await
+        ),
+        Code::Conflict,
+        "unique (connection, ours)"
+    );
+    assert_eq!(
+        code(
+            s.propose(
+                &cx("g5"),
+                &p,
+                Provider::Caldav,
+                "x",
+                None,
+                vec![cand(ours[2], "phone")]
+            )
+            .await
+        ),
+        Code::Conflict,
+        "unique theirs"
+    );
+    assert_eq!(
+        code(
+            s.propose(
+                &cx("g6"),
+                &p,
+                Provider::Caldav,
+                "x",
+                None,
+                vec![cand(theirs_q, "n3")]
+            )
+            .await
+        ),
         Code::Invalid,
-        "no copy of a copy"
+        "ours is the person's own"
     );
-    let me = CalendarRef::Ours(own.id);
+
+    // nothing runs before confirm
+    assert_eq!(code(s.run(&cx("g7"), &conn.id).await), Code::Conflict);
+    s.seed_plan(
+        &conn.id,
+        vec![
+            plan(phone, "u1", Flow::In, Op::Add),
+            plan(work, "u2", Flow::Out, Op::Add),
+            plan(work, "u3", Flow::In, Op::Conflict),
+        ],
+    );
+    let preview = s.confirm(&cx("g8"), &conn.id).await.expect("confirm");
+    assert_eq!(preview.connection, conn.id);
     assert_eq!(
-        code(s.set_links(&cx("g5"), &p, vec![link(me.clone(), me)]).await),
-        Code::Invalid
+        preview.operations.len(),
+        3,
+        "the plan, per direction, with conflicts"
+    );
+    assert_eq!(
+        state(s, &p, &conn.id).await,
+        ConnectionState::Proposed,
+        "a preview changes nothing"
+    );
+    assert!(
+        s.activity(&p, None, 100)
+            .await
+            .expect("activity")
+            .is_empty()
+    );
+    assert!(s.emitted().iter().all(|e| e.kind != "cal.sync.ran"));
+    let rows = s.execute(&cx("g9"), &preview.id).await.expect("execute");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2].op, Op::Conflict);
+    assert!(rows.iter().all(|r| r.run == rows[0].run));
+    let pairs = s.pairs(&p).await.expect("pairs");
+    assert!(
+        pairs
+            .iter()
+            .filter(|x| x.connection == conn.id)
+            .all(|x| x.state == PairState::Live)
+    );
+    assert_eq!(s.activity(&p, None, 100).await.expect("activity"), rows);
+    assert_eq!(
+        s.activity(&p, Some(&rows[0].id), 100).await.expect("after"),
+        rows[1..]
+    );
+    assert_eq!(
+        code(
+            s.activity(&p, Some(&ActivityId::mint().expect("mint")), 1)
+                .await
+        ),
+        Code::NotFound
+    );
+    assert!(
+        s.activity(&q, None, 100)
+            .await
+            .expect("activity")
+            .is_empty()
+    );
+    assert_eq!(
+        kinds(&s.emitted())
+            .iter()
+            .filter(|k| *k == "cal.sync.ran")
+            .count(),
+        1
+    );
+    assert_eq!(
+        code(s.execute(&cx("g10"), &preview.id).await),
+        Code::NotFound,
+        "a preview executes once"
+    );
+    assert_eq!(code(s.confirm(&cx("g11"), &conn.id).await), Code::Conflict);
+
+    // ticks: off, back on, declared pairs are locked
+    let off = s
+        .tick(&cx("g12"), &work, Direction::Off)
+        .await
+        .expect("tick");
+    assert_eq!((off.state, off.origin), (PairState::Off, Origin::Ticked));
+    s.seed_plan(&conn.id, vec![plan(work, "u4", Flow::Out, Op::Add)]);
+    assert!(
+        s.run(&cx("g13"), &conn.id).await.expect("run").is_empty(),
+        "an off pair runs nothing"
+    );
+    let on = s
+        .tick(&cx("g14"), &work, Direction::Both)
+        .await
+        .expect("tick");
+    assert_eq!(on.state, PairState::Live);
+    let decl = s.seed_declared(
+        &conn.id,
+        ours[2],
+        them("declared"),
+        Direction::Both,
+        "the owner declared it",
+    );
+    assert_eq!(
+        (decl.origin, decl.state),
+        (Origin::Declared, PairState::Live)
+    );
+    assert_eq!(
+        code(s.tick(&cx("g15"), &decl.id, Direction::Off).await),
+        Code::NotAllowed,
+        "a declared pair cannot be ticked"
+    );
+    assert_eq!(
+        code(
+            s.tick(&cx("g16"), &PairId::mint().expect("mint"), Direction::Off)
+                .await
+        ),
+        Code::NotFound
+    );
+
+    // Stop removes nothing and stops all runs
+    let event = s
+        .create_event(
+            &cx("g17"),
+            &ours[0],
+            NewEvent::simple("kept", timed(at(0, 10, 0), at(0, 11, 0))),
+        )
+        .await
+        .expect("event");
+    let calendars = s.calendars(&p).await.expect("calendars");
+    let stopped = s.stop(&cx("g18"), &conn.id).await.expect("stop");
+    assert_eq!(stopped.state, ConnectionState::Stopped);
+    assert_eq!(s.calendars(&p).await.expect("calendars"), calendars);
+    assert_eq!(
+        s.event(&event.id).await.expect("event"),
+        event,
+        "stop removes nothing"
+    );
+    assert!(
+        s.pairs(&p)
+            .await
+            .expect("pairs")
+            .iter()
+            .filter(|x| x.connection == conn.id)
+            .all(|x| !matches!(x.state, PairState::Live | PairState::Held)),
+        "a pair is live only under a live connection"
+    );
+    s.seed_plan(&conn.id, vec![plan(phone, "u5", Flow::In, Op::Add)]);
+    assert_eq!(
+        code(s.run(&cx("g19"), &conn.id).await),
+        Code::Conflict,
+        "stopped runs nothing"
+    );
+    assert_eq!(
+        s.stop(&cx("g20"), &conn.id)
+            .await
+            .expect("stop again")
+            .state,
+        ConnectionState::Stopped
+    );
+
+    // resume goes through a preview
+    let preview = s.resume(&cx("g21"), &conn.id).await.expect("resume");
+    assert_eq!(preview.operations.len(), 1);
+    assert_eq!(
+        state(s, &p, &conn.id).await,
+        ConnectionState::Stopped,
+        "resume changes nothing before execute"
+    );
+    s.stop(&cx("g22"), &conn.id).await.expect("stop");
+    assert_eq!(
+        code(s.execute(&cx("g23"), &preview.id).await),
+        Code::NotFound,
+        "a stop voids the previews"
+    );
+    let preview = s.resume(&cx("g24"), &conn.id).await.expect("resume");
+    s.execute(&cx("g25"), &preview.id).await.expect("execute");
+    assert_eq!(state(s, &p, &conn.id).await, ConnectionState::Live);
+    assert_eq!(code(s.resume(&cx("g26"), &conn.id).await), Code::Conflict);
+
+    // STOP ALL stops every connection of the person, and only theirs
+    let second = s
+        .propose(
+            &cx("g27"),
+            &p,
+            Provider::Caldav,
+            "second",
+            None,
+            vec![cand(ours[3], "d1")],
+        )
+        .await
+        .expect("propose");
+    let preview = s.confirm(&cx("g28"), &second.id).await.expect("confirm");
+    s.execute(&cx("g29"), &preview.id).await.expect("execute");
+    let qc = s
+        .propose(
+            &cx("g30"),
+            &q,
+            Provider::Caldav,
+            "q",
+            None,
+            vec![cand(theirs_q, "q1")],
+        )
+        .await
+        .expect("propose");
+    let preview = s.confirm(&cx("g31"), &qc.id).await.expect("confirm");
+    s.execute(&cx("g32"), &preview.id).await.expect("execute");
+    let all = s.stop_all(&cx("g33"), &p).await.expect("stop all");
+    assert!(all.len() == 3 && all.iter().all(|c| c.state == ConnectionState::Stopped));
+    assert!(
+        s.connections(&p)
+            .await
+            .expect("connections")
+            .iter()
+            .all(|c| c.state == ConnectionState::Stopped)
+    );
+    assert_eq!(state(s, &q, &qc.id).await, ConnectionState::Live);
+
+    // a removal beyond the limit holds the pair
+    assert_eq!(s.limit(&p).await.expect("limit"), Limit { removals: 10 });
+    s.set_limit(&cx("g34"), &p, Limit { removals: 1 })
+        .await
+        .expect("limit");
+    assert_eq!(s.limit(&p).await.expect("limit").removals, 1);
+    let preview = s.resume(&cx("g35"), &conn.id).await.expect("resume");
+    s.execute(&cx("g36"), &preview.id).await.expect("execute");
+    s.seed_plan(
+        &conn.id,
+        vec![
+            plan(phone, "r1", Flow::In, Op::Remove),
+            plan(phone, "r2", Flow::In, Op::Remove),
+            plan(phone, "r3", Flow::Out, Op::Remove),
+            plan(work, "a1", Flow::In, Op::Add),
+        ],
+    );
+    let rows = s.run(&cx("g37"), &conn.id).await.expect("run");
+    assert_eq!(rows.len(), 1, "the held pair executes nothing");
+    assert_eq!(rows[0].pair, work);
+    let held = s.pairs(&p).await.expect("pairs");
+    assert_eq!(
+        held.iter().find(|x| x.id == phone).expect("pair").state,
+        PairState::Held
+    );
+    assert_eq!(
+        held.iter().find(|x| x.id == work).expect("pair").state,
+        PairState::Live
+    );
+    s.seed_plan(&conn.id, vec![plan(phone, "r4", Flow::Out, Op::Add)]);
+    assert!(s.run(&cx("g38"), &conn.id).await.expect("run").is_empty());
+    s.seed_plan(&conn.id, vec![plan(phone, "r1", Flow::In, Op::Remove)]);
+    let preview = s
+        .resume(&cx("g39"), &conn.id)
+        .await
+        .expect("a held pair resumes by preview");
+    assert_eq!(preview.operations.len(), 1);
+    s.execute(&cx("g40"), &preview.id).await.expect("execute");
+    let held = s.pairs(&p).await.expect("pairs");
+    assert_eq!(
+        held.iter().find(|x| x.id == phone).expect("pair").state,
+        PairState::Live
     );
 }
 
