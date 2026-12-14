@@ -1,130 +1,240 @@
-//! One interface per slot, `a` to `z`.
+//! One module per slot, `a` to `z`: the operations each slot offers, the
+//! events it emits and the operations of other families it calls.
 //!
-//! A slot's trait says what the slot OFFERS. Its hooks are the
-//! [`crate::change::Change`] variants it emits (named in each module) and the
-//! plug-in traits it calls (such as [`b::PlaceProvider`]). A slot an adopted
-//! product serves today gets an adapter that implements the trait over the
-//! product's network interface, in the slot's own repository; nothing else
-//! speaks to the product.
+//! The measure for every operation is "a useful primitive": small, useful
+//! alone, combinable, self-describing, safe to repeat (every changing call
+//! takes a [`Context`] with an idempotency key), refusing explicitly (the
+//! one [`Refusal`](crate::convention::agent::Refusal) shape) and, when
+//! consequential, previewable (through slot `a`, or `p`'s `drift`).
 //!
-//! Traits marked **Unstable** have a written promise and no decided
-//! operations yet. They exist so that code can name the slot; they gain
-//! operations, with a contract version bump, when the slot is first used.
+//! A slot with only a promise (see [`crate::Slot::promise`]) has no module
+//! content: its operations are written when something first needs them.
+//! The traits here that OTHER families implement are marked "implemented
+//! by": [`b::PlaceProvider`] (studio), [`b::Payments`] (money),
+//! [`x::MailSend`] (mail).
 
 use crate::Result;
-use crate::change::Envelope;
+use crate::convention::agent::Context;
+use crate::convention::envelope::Envelope;
+use crate::convention::external::External;
+use crate::convention::id::AnyId;
+use crate::convention::party::Party;
 use crate::id::*;
 use crate::noun::*;
-use crate::time::{Instant, Span, Zone, ZonedTime};
+use crate::time::{Instant, Span, Zone};
+use serde::{Deserialize, Serialize};
+use std::future::Future;
 
-/// `a` agent: the interface agents use. Operations follow the shape of the
-/// Model Context Protocol (named tools, JSON input and output), so one
-/// adapter can serve them to any agent. No changes emitted.
+/// `a` agent: the family's operations for agents (and people), as an MCP
+/// tool manifest. Emits `cal.approval.requested`, `.given`, `.refused`.
+///
+/// Rules (contract-tested): the manifest is well formed; an unknown
+/// operation is `not_found`; a caller not acting for the grant's person is
+/// `not_allowed`; an ungranted `send-outside` or `spend` returns
+/// `needs_approval` with an approval id and acts only when that person
+/// gives the approval in a call of their own; `preview` changes nothing;
+/// a repeated call with the same key acts once.
 pub mod a {
     use super::*;
+    use crate::convention::agent::{ApprovalId, Grant, Manifest, Preview};
 
-    /// One tool an agent may call.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct ToolSpec {
-        pub name: String,
-        pub description: String,
-        /// JSON Schema of the input, as text.
-        pub input_schema: String,
-    }
-
-    pub trait Agent {
-        fn tools(&self) -> Result<Vec<ToolSpec>>;
-        /// Calls a tool with JSON input; answers JSON. Unknown tool:
-        /// `NotFound`.
-        fn call(&self, tool: &str, input: &str) -> Result<String>;
+    pub trait Agent: Send + Sync {
+        fn manifest(&self) -> impl Future<Output = Result<Manifest>> + Send;
+        fn preview(
+            &self,
+            cx: &Context,
+            grant: &Grant,
+            operation: &str,
+            input: &serde_json::Value,
+        ) -> impl Future<Output = Result<Preview>> + Send;
+        fn call(
+            &self,
+            cx: &Context,
+            grant: &Grant,
+            operation: &str,
+            input: &serde_json::Value,
+        ) -> impl Future<Output = Result<serde_json::Value>> + Send;
+        /// The person the approval names gives (`true`) or refuses it. A
+        /// given approval runs the parked call and returns its output;
+        /// a refused one returns `null`.
+        fn decide(
+            &self,
+            cx: &Context,
+            approval: &ApprovalId,
+            give: bool,
+        ) -> impl Future<Output = Result<serde_json::Value>> + Send;
     }
 }
 
-/// `b` booking: meeting types offered for booking and the bookings made.
-/// Emits `booking.requested`, `.confirmed`, `.declined`, `.expired`,
-/// `.cancelled`, `.rescheduled`. Calls a [`PlaceProvider`] at confirmation
-/// when the meeting type's place is `Generated`.
+/// `b` booking: meeting types, offers and bookings.
+/// Emits `cal.offer.created`, `cal.booking.requested`, `.confirmed`,
+/// `.declined`, `.expired`, `.cancelled`, `.rescheduled`.
+/// Calls [`PlaceProvider`] at confirmation when the place is `generated`.
 pub mod b {
     use super::*;
-    use crate::change::Party;
 
     /// What a guest asks for.
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
     pub struct BookingRequest {
         pub meeting_type: MeetingTypeId,
-        pub guest: Guest,
-        pub start: ZonedTime,
+        pub guest: Party,
+        pub start: Instant,
+        pub booked_in_zone: Zone,
         /// `None`: the type's default length.
+        #[serde(default)]
         pub length_minutes: Option<u32>,
+        /// The offer the guest came through, if any.
+        #[serde(default)]
+        pub offer: Option<OfferId>,
     }
 
     /// Rules (contract-tested):
-    /// * a length the type does not offer is `Invalid`;
-    /// * a start that is not a free slot is `Conflict`;
-    /// * a type that needs approval gives `Requested`, else `Confirmed`;
-    /// * `Requested` and `Confirmed` hold their time (busy for the host);
+    /// * a length the type does not offer is `invalid`;
+    /// * a start that is not free is `conflict`;
+    /// * a type that needs approval or payment gives `requested`, else
+    ///   `confirmed`;
+    /// * `requested` and `confirmed` hold their time;
     /// * a confirmed booking has its event in the type's calendar and a
-    ///   place that is not `Generated`;
-    /// * moves: confirm and decline only from `Requested`; cancel and
-    ///   reschedule only from `Requested` or `Confirmed`; anything else is
-    ///   `Conflict`.
-    pub trait Bookings {
-        fn meeting_types(&self, owner: &PersonId) -> Result<Vec<MeetingType>>;
+    ///   place that is not `generated`;
+    /// * an offer is of the booked type, not expired and used once
+    ///   (`conflict`);
+    /// * confirm and decline only from `requested`; cancel and reschedule
+    ///   only from `requested` or `confirmed`; else `conflict`;
+    /// * the same idempotency key with the same request gives the same
+    ///   booking and one event.
+    pub trait Bookings: Send + Sync {
+        fn meeting_types(
+            &self,
+            owner: &PersonId,
+        ) -> impl Future<Output = Result<Vec<MeetingType>>> + Send;
         /// Free starts for the type in the window, as spans of the length.
         fn slots(
             &self,
             meeting_type: &MeetingTypeId,
             window: Span,
             length_minutes: Option<u32>,
-        ) -> Result<Vec<Span>>;
-        fn book(&self, request: BookingRequest) -> Result<Booking>;
-        fn booking(&self, id: &BookingId) -> Result<Booking>;
-        fn confirm(&self, id: &BookingId) -> Result<Booking>;
-        fn decline(&self, id: &BookingId) -> Result<Booking>;
-        fn cancel(&self, id: &BookingId, by: Party) -> Result<Booking>;
-        fn reschedule(&self, id: &BookingId, start: ZonedTime) -> Result<Booking>;
+        ) -> impl Future<Output = Result<Vec<Span>>> + Send;
+        fn offer(
+            &self,
+            cx: &Context,
+            meeting_type: &MeetingTypeId,
+            party: Party,
+            expires: Instant,
+        ) -> impl Future<Output = Result<Offer>> + Send;
+        fn book(
+            &self,
+            cx: &Context,
+            request: BookingRequest,
+        ) -> impl Future<Output = Result<Booking>> + Send;
+        fn booking(&self, id: &BookingId) -> impl Future<Output = Result<Booking>> + Send;
+        fn confirm(
+            &self,
+            cx: &Context,
+            id: &BookingId,
+        ) -> impl Future<Output = Result<Booking>> + Send;
+        fn decline(
+            &self,
+            cx: &Context,
+            id: &BookingId,
+        ) -> impl Future<Output = Result<Booking>> + Send;
+        fn cancel(
+            &self,
+            cx: &Context,
+            id: &BookingId,
+        ) -> impl Future<Output = Result<Booking>> + Send;
+        fn reschedule(
+            &self,
+            cx: &Context,
+            id: &BookingId,
+            start: Instant,
+        ) -> impl Future<Output = Result<Booking>> + Send;
     }
 
-    /// The plug-in point for meeting places: another family (today the
-    /// studio's meeting service) makes the link for a booking.
-    pub trait PlaceProvider {
-        fn place_for(&self, booking: &Booking) -> Result<Place>;
+    /// What the booking slot hands a place provider: ids, the window and
+    /// the parties, nothing else of the booking.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct PlaceRequest {
+        pub booking: BookingId,
+        pub window: Span,
+        pub host: PersonId,
+        pub guest: Party,
+    }
+
+    /// What a place provider answers.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PlaceGrant {
+        /// The provider family's id of the session.
+        pub session: AnyId,
+        pub link: String,
+    }
+
+    /// The plug-in point for meeting places. IMPLEMENTED BY the studio
+    /// family (its published operation, called synchronously because the
+    /// booking needs the link before it is confirmed). Safe to repeat: the
+    /// same key gives the same session.
+    pub trait PlaceProvider: Send + Sync {
+        fn open_session(
+            &self,
+            cx: &Context,
+            request: PlaceRequest,
+        ) -> impl Future<Output = Result<PlaceGrant>> + Send;
+    }
+
+    /// What the booking slot asks of payment.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct PaymentRequest {
+        pub booking: BookingId,
+        pub meeting_type: MeetingTypeId,
+        pub payer: Party,
+    }
+
+    /// Asking for a payment. IMPLEMENTED BY the money family, which knows
+    /// the price and emits its own events (a captured payment is what the
+    /// paid-booking reaction waits for). Safe to repeat: the same key gives
+    /// the same payment.
+    pub trait Payments: Send + Sync {
+        fn request_payment(
+            &self,
+            cx: &Context,
+            request: PaymentRequest,
+        ) -> impl Future<Output = Result<AnyId>> + Send;
     }
 }
 
 /// `c` checks: canaries that prove the family works end to end.
-/// Emits `check.failed`.
 pub mod c {
+    use super::*;
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
     pub enum Outcome {
         Pass,
         Fail(String),
     }
 
-    pub trait Check {
+    pub trait Check: Send + Sync {
         fn name(&self) -> &str;
-        fn run(&self) -> Outcome;
+        fn run(&self) -> impl Future<Output = Outcome> + Send;
     }
 }
 
-/// `d` desktop: what the desktop bar shows. **Unstable.**
-pub mod d {
-    pub trait Desktop {}
-}
-
-/// `e` events: change events published for other systems. The sink makes
-/// delivery idempotent on the envelope id.
+/// `e` events: the family's outbox. Every envelope a slot emits passes
+/// here once; delivery to other families (signed webhooks, a log) is the
+/// outbox's adapter.
 pub mod e {
     use super::*;
 
-    pub trait ChangeSink {
-        fn publish(&self, envelope: &Envelope) -> Result<()>;
+    /// Rules (contract-tested): publishing the same envelope twice keeps
+    /// one; the same id with other content is `conflict`.
+    pub trait Outbox: Send + Sync {
+        fn publish(&self, envelope: &Envelope) -> impl Future<Output = Result<()>> + Send;
     }
 }
 
 /// `f` free/busy: working hours, busy time, finding a common free time.
-/// No changes emitted (hours changes are an open point).
 pub mod f {
     use super::*;
 
@@ -132,37 +242,46 @@ pub mod f {
     /// events and from bookings that hold their time; a found time has the
     /// asked length, lies in the window, in every person's hours and in
     /// nobody's busy time.
-    pub trait Availability {
-        fn working_hours(&self, person: &PersonId) -> Result<WorkingHours>;
-        fn set_working_hours(&self, hours: WorkingHours) -> Result<()>;
-        fn free_busy(&self, person: &PersonId, window: Span) -> Result<FreeBusy>;
+    pub trait Availability: Send + Sync {
+        fn working_hours(
+            &self,
+            person: &PersonId,
+        ) -> impl Future<Output = Result<WorkingHours>> + Send;
+        fn set_working_hours(
+            &self,
+            cx: &Context,
+            hours: WorkingHours,
+        ) -> impl Future<Output = Result<()>> + Send;
+        fn free_busy(
+            &self,
+            person: &PersonId,
+            window: Span,
+        ) -> impl Future<Output = Result<FreeBusy>> + Send;
         fn find_time(
             &self,
             people: &[PersonId],
             window: Span,
             length_minutes: u32,
-        ) -> Result<Vec<Span>>;
+        ) -> impl Future<Output = Result<Vec<Span>>> + Send;
     }
 }
 
-/// `g` gateway: links that copy outside calendars into ours and ours out.
-/// Emits `sync.ran`.
+/// `g` gateway: declared links that copy outside calendars into ours and
+/// ours out. Emits `cal.sync.ran`.
 pub mod g {
     use super::*;
 
     /// A calendar on either side of a link.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
     pub enum CalendarRef {
         Ours(CalendarId),
-        /// A provider's calendar, by provider and the name it shows.
-        Outside {
-            provider: String,
-            name: String,
-        },
+        /// A provider's calendar, by the provider's id.
+        Outside(External),
     }
 
     /// What a copy carries besides the time.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Carries {
         pub title: bool,
         pub description: bool,
@@ -170,7 +289,7 @@ pub mod g {
     }
 
     /// One direction of copying: every event of `from` appears in `to`.
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct SyncLink {
         pub from: CalendarRef,
         pub to: CalendarRef,
@@ -178,38 +297,62 @@ pub mod g {
     }
 
     /// Rules (contract-tested): `set_links` replaces the owner's whole list;
-    /// a calendar that is the destination of one link may not be the source
-    /// of another (no copy of a copy: that is how echoes start), and a link
-    /// may not point at itself; both are `Invalid`.
-    pub trait Gateway {
-        fn links(&self, owner: &PersonId) -> Result<Vec<SyncLink>>;
-        fn set_links(&self, owner: &PersonId, links: Vec<SyncLink>) -> Result<()>;
+    /// a destination may not also be a source (no copy of a copy) and a
+    /// link may not point at itself (`invalid`).
+    pub trait Gateway: Send + Sync {
+        fn links(&self, owner: &PersonId) -> impl Future<Output = Result<Vec<SyncLink>>> + Send;
+        fn set_links(
+            &self,
+            cx: &Context,
+            owner: &PersonId,
+            links: Vec<SyncLink>,
+        ) -> impl Future<Output = Result<()>> + Send;
     }
 }
 
-/// `h` hooks: things happening elsewhere that create calendar events.
-/// **Unstable.**
+/// `h` hooks: where other families' envelopes arrive. A receiver names the
+/// event types it accepts and handles each envelope id once.
 pub mod h {
-    pub trait Intake {}
+    use super::*;
+
+    /// What a receiver did with an envelope.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Receipt {
+        /// Acted on it (possibly emitting envelopes caused by it).
+        Handled,
+        /// This id was handled before; nothing done.
+        AlreadySeen,
+        /// Not a type this receiver accepts; nothing done.
+        Ignored,
+    }
+
+    /// Rules (contract-tested): an envelope that fails the convention's
+    /// check is `invalid`; a second delivery of an id is `already_seen` and
+    /// acts nothing; a type not accepted is `ignored`.
+    pub trait Intake: Send + Sync {
+        /// The CloudEvents types accepted (`cfi.payment.captured`, ...).
+        fn accepts(&self) -> Vec<String>;
+        fn receive(&self, envelope: &Envelope) -> impl Future<Output = Result<Receipt>> + Send;
+    }
 }
 
-/// `i` import: calendars from files, feeds and old systems. **Unstable**
-/// (today an import is a series of `create_event` calls).
-pub mod i {
-    pub trait Import {}
-}
-
-/// `j` journal: our own lasting record, in our format. Every envelope that
-/// passes `e` is appended here; bookings are the record that matters most.
+/// `j` journal: our own lasting record of the family's envelopes. It holds
+/// no personal fields (envelopes never carry them), so erasure never
+/// rewrites it.
 pub mod j {
     use super::*;
 
     /// Rules (contract-tested): appending the same envelope twice keeps one;
-    /// the same id with other content is `Conflict`; `read` returns
+    /// the same id with other content is `conflict`; `read` returns
     /// envelopes in append order after the given id.
-    pub trait Journal {
-        fn append(&self, envelope: &Envelope) -> Result<()>;
-        fn read(&self, after: Option<&ChangeId>, limit: usize) -> Result<Vec<Envelope>>;
+    pub trait Journal: Send + Sync {
+        fn append(&self, envelope: &Envelope) -> impl Future<Output = Result<()>> + Send;
+        fn read(
+            &self,
+            after: Option<&EnvelopeId>,
+            limit: usize,
+        ) -> impl Future<Output = Result<Vec<Envelope>>> + Send;
     }
 }
 
@@ -218,7 +361,8 @@ pub mod j {
 pub mod k {
     use super::*;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
     pub enum CredentialState {
         Valid,
         ExpiresAt(Instant),
@@ -226,59 +370,59 @@ pub mod k {
         Missing,
     }
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Credential {
-        /// What it is for, such as the provider and account.
-        pub name: String,
+        /// The account at the provider it is for.
+        pub account: External,
         pub state: CredentialState,
     }
 
-    pub trait Keys {
-        fn credentials(&self, owner: &PersonId) -> Result<Vec<Credential>>;
+    pub trait Keys: Send + Sync {
+        fn credentials(
+            &self,
+            owner: &PersonId,
+        ) -> impl Future<Output = Result<Vec<Credential>>> + Send;
     }
 }
 
-/// `l` library: this crate. Its interface is [`crate::store::CalendarStore`]
-/// and the nouns; no further trait.
-pub mod l {}
-
-/// `m` monitoring: health and counts of the family. **Unstable.**
-pub mod m {
-    pub trait Monitor {}
-}
-
-/// `n` notify: reminders reach people. Emits `reminder.due`.
+/// `n` notify: reminders reach people. At a reminder's time the slot emits
+/// `cal.reminder.due` (caused by whatever added the reminder); delivery
+/// goes through the mail family's send operation. There is no "what is
+/// due" query to poll.
 pub mod n {
     use super::*;
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct Due {
-        pub reminder: Reminder,
-        pub at: Instant,
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct NewReminder {
+        pub event: CalendarEventId,
+        pub trigger: Trigger,
+        pub to: Party,
     }
 
-    /// Rules (contract-tested): `due` lists the reminders whose firing
-    /// time lies in the window; `BeforeStart` is counted from the event's
-    /// start; a reminder of an unknown event is `NotFound`.
-    pub trait Notify {
-        fn add_reminder(&self, reminder: Reminder) -> Result<()>;
-        fn remove_reminder(&self, id: &ReminderId) -> Result<()>;
-        fn due(&self, window: Span) -> Result<Vec<Due>>;
+    /// Rules (contract-tested): a reminder of an unknown event is
+    /// `not_found`; `before_start` is counted from the event's start; a
+    /// removed reminder never fires; each reminder fires once.
+    pub trait Reminders: Send + Sync {
+        fn add_reminder(
+            &self,
+            cx: &Context,
+            reminder: NewReminder,
+        ) -> impl Future<Output = Result<Reminder>> + Send;
+        fn remove_reminder(
+            &self,
+            cx: &Context,
+            id: &ReminderId,
+        ) -> impl Future<Output = Result<()>> + Send;
     }
 }
 
-/// `o` open feeds: read-only calendars we publish. **Unstable.**
-pub mod o {
-    pub trait Feeds {}
-}
-
-/// `p` plan: a declared state is applied and drift is reported.
-/// Emits `plan.drift`.
+/// `p` plan: a declared state is applied and drift is reported. `drift` is
+/// the preview of `apply`.
 pub mod p {
     use super::*;
 
     /// One difference between the declaration and the live state.
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Drift {
         pub path: String,
         pub declared: Option<String>,
@@ -287,92 +431,110 @@ pub mod p {
 
     /// Rules (contract-tested): after `apply`, `drift` is empty; a second
     /// `apply` changes nothing and reports nothing.
-    pub trait Plan {
+    pub trait Plan: Send + Sync {
         /// The declaration this plan applies (each product's applier has
         /// its own).
-        type Declaration;
-        fn drift(&self, declared: &Self::Declaration) -> Result<Vec<Drift>>;
-        /// Applies and returns what it changed.
-        fn apply(&self, declared: &Self::Declaration) -> Result<Vec<Drift>>;
-    }
-}
-
-/// `q` queue: work that waits its turn. **Unstable** (the products keep
-/// their own queues today).
-pub mod q {
-    pub trait Queue {}
-}
-
-/// `r` resources: rooms and equipment as calendar users.
-pub mod r {
-    use super::*;
-
-    pub trait Resources {
-        fn resources(&self) -> Result<Vec<Resource>>;
-        fn add_resource(
+        type Declaration: Sync;
+        fn drift(
             &self,
-            name: &str,
-            kind: ResourceKind,
-            address: Address,
-        ) -> Result<Resource>;
+            declared: &Self::Declaration,
+        ) -> impl Future<Output = Result<Vec<Drift>>> + Send;
+        /// Applies and returns what it changed.
+        fn apply(
+            &self,
+            cx: &Context,
+            declared: &Self::Declaration,
+        ) -> impl Future<Output = Result<Vec<Drift>>> + Send;
     }
 }
 
-/// `s` share: calendars shared with people. Emits `sharing.changed`.
+/// `s` share: calendars shared with people. Emits `cal.share.changed`.
 pub mod s {
     use super::*;
 
-    /// Rules (contract-tested): one grant per calendar and person (a new
-    /// grant replaces the old); the owner cannot be granted (`Invalid`);
-    /// revoking a grant that does not exist is `NotFound`.
-    pub trait Sharing {
-        fn grants(&self, calendar: &CalendarId) -> Result<Vec<Grant>>;
-        fn grant(&self, grant: Grant) -> Result<()>;
-        fn revoke(&self, calendar: &CalendarId, person: &PersonId) -> Result<()>;
+    /// Rules (contract-tested): one share per calendar and person (a new
+    /// one replaces the old); the owner cannot be given one (`invalid`);
+    /// removing a share that does not exist is `not_found`.
+    pub trait Sharing: Send + Sync {
+        fn shares(&self, calendar: &CalendarId) -> impl Future<Output = Result<Vec<Share>>> + Send;
+        fn share(&self, cx: &Context, share: Share) -> impl Future<Output = Result<()>> + Send;
+        fn unshare(
+            &self,
+            cx: &Context,
+            calendar: &CalendarId,
+            person: &PersonId,
+        ) -> impl Future<Output = Result<()>> + Send;
     }
 }
 
-/// `t` tasks: to-dos with dates (iCalendar `VTODO`). **Unstable.**
-pub mod t {
-    pub trait Tasks {}
-}
-
-/// `u` user management: who the people are.
+/// `u` users: which of OUR MEMBERS take part in the calendar family. The
+/// directory decides membership; the relationships family owns the person.
 pub mod u {
     use super::*;
 
-    pub trait Directory {
-        fn people(&self) -> Result<Vec<Person>>;
-        fn person(&self, id: &PersonId) -> Result<Person>;
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Member {
+        pub person: PersonId,
+        /// The directory account.
+        pub account: External,
+        /// The member's calendar address (organizer of their events).
+        pub address: crate::convention::address::Address,
+    }
+
+    pub trait Members: Send + Sync {
+        fn members(&self) -> impl Future<Output = Result<Vec<Member>>> + Send;
     }
 }
 
-/// `v` verify: duplicates and lost invitations. **Unstable.**
-pub mod v {
-    pub trait Verify {}
-}
-
-/// `w` web: calendars in a browser. **Unstable.**
-pub mod w {
-    pub trait Web {}
-}
-
-/// `x` exchange: invitations to and from outside (iTIP).
-/// Emits `invitation.sent`, `invitation.received`.
+/// `x` exchange: invitations to and from outside (iTIP). Sends through the
+/// mail family; emits `cal.invitation.sent` with the carrying mail's id.
+/// Incoming invitations arrive through `h` from the mail family's events.
 pub mod x {
     use super::*;
 
-    /// Rules (contract-tested): an invitation needs at least one recipient;
-    /// a sequence lower than one already sent for the same uid is stale
-    /// (`Conflict`), as iTIP says.
-    pub trait Exchange {
-        fn send(&self, invitation: &Invitation) -> Result<()>;
-        fn history(&self, uid: &str) -> Result<Vec<Invitation>>;
+    /// A mail the calendar asks the mail family to send.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct Mail {
+        pub to: Vec<Party>,
+        pub subject: String,
+        pub text: String,
+        /// An iCalendar object for a `text/calendar` part (iMIP).
+        #[serde(default)]
+        pub calendar: Option<String>,
+    }
+
+    /// Sending a mail. IMPLEMENTED BY the mail family. Answers the sent
+    /// mail's RFC 5322 `Message-Id` as an external id. Safe to repeat: the
+    /// same key sends once.
+    pub trait MailSend: Send + Sync {
+        fn send_mail(
+            &self,
+            cx: &Context,
+            mail: Mail,
+        ) -> impl Future<Output = Result<External>> + Send;
+    }
+
+    /// What `send` is given; the slot assigns the id and records the mail.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Outgoing {
+        pub method: Method,
+        pub event: CalendarEventId,
+        pub to: Vec<Party>,
+    }
+
+    /// Rules (contract-tested): an invitation needs a recipient; a sequence
+    /// lower than one already sent for the uid is `conflict` (iTIP); a sent
+    /// invitation records the carrying mail; the same key sends once.
+    pub trait Exchange: Send + Sync {
+        fn send(
+            &self,
+            cx: &Context,
+            outgoing: Outgoing,
+        ) -> impl Future<Output = Result<Invitation>> + Send;
+        fn history(&self, uid: &str) -> impl Future<Output = Result<Vec<Invitation>>> + Send;
     }
 }
-
-/// `y` why: private prose in its own repository; no code.
-pub mod y {}
 
 /// `z` zones: the rules of time zones. Holidays and regional calendars come
 /// later.
@@ -380,9 +542,9 @@ pub mod z {
     use super::*;
 
     /// Rules (contract-tested): `UTC` is known with offset 0; a well-formed
-    /// but unknown zone is `NotFound`.
-    pub trait Zones {
+    /// but unknown zone is `not_found`.
+    pub trait Zones: Send + Sync {
         /// Seconds east of UTC in the zone at the instant.
-        fn offset(&self, zone: &Zone, at: Instant) -> Result<i32>;
+        fn offset(&self, zone: &Zone, at: Instant) -> impl Future<Output = Result<i32>> + Send;
     }
 }

@@ -1,0 +1,81 @@
+{
+  "form": "refusal",
+  "standard": "RFC 9457 problem details; our codes are problem types /problems/<code>; approval is an extension member",
+  "codes": {
+    "not-allowed": 403,
+    "needs-approval": 403,
+    "invalid": 422,
+    "not-found": 404,
+    "conflict": 409,
+    "unavailable": 503
+  },
+  "valid": [
+    {
+      "type": "/problems/conflict",
+      "title": "Conflict",
+      "status": 409,
+      "detail": "that time is not free"
+    },
+    {
+      "type": "/problems/needs-approval",
+      "title": "Needs approval",
+      "status": 403,
+      "detail": "cal.b.cancel reaches outside",
+      "approval": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293"
+    },
+    {
+      "type": "/problems/not-found",
+      "title": "Not found",
+      "status": 404,
+      "detail": "booking 01936d2a-3c4f-7a1b-9c2d-4e5f60718293"
+    }
+  ],
+  "invalid": [
+    {
+      "why": "needs approval without an approval id",
+      "problem": {
+        "type": "/problems/needs-approval",
+        "title": "Needs approval",
+        "status": 403,
+        "detail": "x"
+      }
+    },
+    {
+      "why": "an approval id on another code",
+      "problem": {
+        "type": "/problems/conflict",
+        "title": "Conflict",
+        "status": 409,
+        "detail": "x",
+        "approval": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293"
+      }
+    },
+    {
+      "why": "status differs from the type's",
+      "problem": {
+        "type": "/problems/conflict",
+        "title": "Conflict",
+        "status": 400,
+        "detail": "x"
+      }
+    },
+    {
+      "why": "unknown type",
+      "problem": {
+        "type": "about:blank",
+        "title": "Bad",
+        "status": 400,
+        "detail": "x"
+      }
+    },
+    {
+      "why": "no reason",
+      "problem": {
+        "type": "/problems/invalid",
+        "title": "Invalid input",
+        "status": 422,
+        "detail": " "
+      }
+    }
+  ]
+}

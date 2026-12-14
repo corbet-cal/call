@@ -1,0 +1,43 @@
+{
+  "form": "party",
+  "standard": "ours (no standard has a maybe-person reference); member names after JSContact (name, address); a person id is the JSContact card's uid without urn:uuid:",
+  "valid": [
+    {
+      "person": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293"
+    },
+    {
+      "unresolved": {
+        "address": "guest@example.org",
+        "name": "Guest Name"
+      }
+    },
+    {
+      "unresolved": {
+        "address": "+41441234567"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "person": "booking:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "unresolved": {
+        "address": "mailto:guest@example.org"
+      }
+    },
+    {
+      "person": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+      "unresolved": {
+        "address": "guest@example.org"
+      }
+    },
+    {},
+    {
+      "unresolved": {
+        "address": "guest@example.org",
+        "email": "x"
+      }
+    }
+  ]
+}

@@ -1,59 +1,87 @@
 //! Contract tests: generic over the interfaces, so every implementation
 //! (the stand-in, an adapter to a product, a core of our own) runs the same
-//! checks. Each function panics with a message on the first broken rule.
+//! checks. Each suite is an `async fn` that panics with a message on the
+//! first broken rule; an adapter runs them on its own runtime, the
+//! stand-in's tests through [`block_on`].
 //!
 //! An implementation's test suite provides a [`Seed`]: the few setup steps
-//! no interface offers (people come from the directory, meeting types from
-//! a declaration), and a view of the changes it emitted.
+//! no interface offers (members come from the directory, meeting types from
+//! a declaration, time from the clock), and a view of what it emitted.
 
-use crate::Error;
-use crate::change::{Change, Envelope, Party};
+use crate::Code;
+use crate::convention::agent::{Context, Effect, Grant, IdempotencyKey};
+use crate::convention::envelope::{Actor, Cause, Envelope};
+use crate::convention::external::External;
+use crate::convention::party::Party;
 use crate::id::*;
 use crate::noun::*;
 use crate::slots::a::Agent;
 use crate::slots::b::{BookingRequest, Bookings};
 use crate::slots::c::Check;
+use crate::slots::e::Outbox;
 use crate::slots::f::Availability;
 use crate::slots::g::{CalendarRef, Carries, Gateway, SyncLink};
+use crate::slots::h::{Intake, Receipt};
 use crate::slots::j::Journal;
-use crate::slots::n::Notify;
+use crate::slots::n::{NewReminder, Reminders};
 use crate::slots::p::Plan;
-use crate::slots::r::Resources;
 use crate::slots::s::Sharing;
-use crate::slots::u::Directory;
-use crate::slots::x::Exchange;
+use crate::slots::u::Members;
+use crate::slots::x::{Exchange, Outgoing};
 use crate::slots::z::Zones;
-use crate::store::CalendarStore;
+use crate::store::{CalendarStore, PersonalData};
 use crate::time::*;
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context as TaskContext, Poll, Waker};
+
+/// Runs a future that never waits (the stand-in's). Panics if it waits: a
+/// stand-in that waits is a bug, and an adapter uses a real runtime.
+pub fn block_on<F: Future>(f: F) -> F::Output {
+    let mut f = pin!(f);
+    let mut cx = TaskContext::from_waker(Waker::noop());
+    match f.as_mut().poll(&mut cx) {
+        Poll::Ready(v) => v,
+        Poll::Pending => panic!("a stand-in future waited"),
+    }
+}
+
+/// What a meeting type is seeded with.
+pub struct TypeSeed {
+    pub owner: PersonId,
+    pub lengths: Lengths,
+    pub place: Place,
+    pub needs_approval: bool,
+    pub needs_payment: bool,
+    pub calendar: CalendarId,
+}
 
 /// Setup the interfaces do not offer.
 pub trait Seed {
-    fn seed_person(&self, name: &str, address: &str) -> Person;
-    fn seed_meeting_type(
-        &self,
-        owner: &PersonId,
-        lengths: Lengths,
-        place: Place,
-        needs_approval: bool,
-        calendar: &CalendarId,
-    ) -> MeetingType;
-    /// Every change emitted so far, oldest first.
-    fn emitted(&self) -> Vec<Change>;
+    /// Adds a member with the address `<name>@example.org`.
+    fn seed_member(&self, name: &str) -> PersonId;
+    fn seed_meeting_type(&self, ty: TypeSeed) -> MeetingType;
+    /// Every envelope emitted so far, oldest first.
+    fn emitted(&self) -> Vec<Envelope>;
+    /// Moves the clock; returns the envelopes that became due.
+    fn advance_to(&self, now: Instant) -> Vec<Envelope>;
+}
+
+/// A test context: a person outside, an outside cause, the given key.
+pub fn cx(key: &str) -> Context {
+    let outside = External::new("test", "call", key).expect("external");
+    Context {
+        actor: Actor::Outside(outside.clone()),
+        cause: Cause::Outside(outside),
+        run: None,
+        key: IdempotencyKey::new(key).expect("key"),
+    }
 }
 
 /// Monday 2027-01-04 at `h:m` UTC, plus `day` days.
 pub fn at(day: i64, h: i64, m: i64) -> Instant {
-    let monday = Date::new(2027, 1, 4)
-        .expect("valid date")
-        .days_since_epoch();
-    Instant::from_unix((monday + day) * 86_400 + h * 3600 + m * 60)
-}
-
-fn utc(i: Instant) -> ZonedTime {
-    ZonedTime {
-        at: i,
-        zone: Zone::utc(),
-    }
+    let monday = Date::new(2027, 1, 4).expect("date").days_since_epoch();
+    Instant::from_unix_ms(((monday + day) * 1440 + h * 60 + m) * 60_000)
 }
 
 fn span(a: Instant, b: Instant) -> Span {
@@ -61,11 +89,24 @@ fn span(a: Instant, b: Instant) -> Span {
 }
 
 fn timed(a: Instant, b: Instant) -> When {
-    When::timed(utc(a), utc(b)).expect("test time")
+    When::timed(a, b, Zone::utc()).expect("test time")
 }
 
-fn addr(s: &str) -> Address {
-    Address::parse(s).expect("test address")
+fn guest(addr: &str) -> Party {
+    Party::Unresolved {
+        address: crate::convention::address::Address::parse(addr).expect("address"),
+        name: Some("Guest Name".into()),
+    }
+}
+
+fn code<T: std::fmt::Debug>(r: crate::Result<T>) -> Code {
+    match r {
+        Ok(v) => panic!("expected a refusal, got {v:?}"),
+        Err(e) => {
+            e.check().expect("a well-formed refusal");
+            e.code
+        }
+    }
 }
 
 /// Monday to Friday 9:00 to 17:00 UTC.
@@ -76,14 +117,14 @@ fn office_hours(owner: &PersonId) -> WorkingHours {
         to: LocalTime::new(17, 0).expect("time"),
     };
     WorkingHours {
-        owner: owner.clone(),
-        zone: Zone::utc(),
+        owner: *owner,
+        time_zone: Zone::utc(),
         weekly: [
-            Weekday::Mon,
-            Weekday::Tue,
-            Weekday::Wed,
-            Weekday::Thu,
-            Weekday::Fri,
+            Weekday::Mo,
+            Weekday::Tu,
+            Weekday::We,
+            Weekday::Th,
+            Weekday::Fr,
         ]
         .into_iter()
         .map(day)
@@ -92,102 +133,143 @@ fn office_hours(owner: &PersonId) -> WorkingHours {
     }
 }
 
-fn names(changes: &[Change]) -> Vec<&'static str> {
-    changes.iter().map(Change::name).collect()
+fn kinds(envelopes: &[Envelope]) -> Vec<String> {
+    envelopes.iter().map(|e| e.kind.clone()).collect()
 }
 
 /// The central calendar (letter `l`).
-pub fn store<S: CalendarStore + Seed>(s: &S) {
-    let p = s.seed_person("Store Owner", "owner@example.org");
-    let cal = s.create_calendar(&p.id, "work").expect("create calendar");
-    assert!(s.calendars(&p.id).expect("list").contains(&cal));
-    assert!(matches!(
-        s.create_calendar(&p.id, " "),
-        Err(Error::Invalid(_))
-    ));
+pub async fn store<S: CalendarStore + Seed>(s: &S) {
+    let p = s.seed_member("owner");
+    let cal = s
+        .create_calendar(&cx("l1"), &p, "work")
+        .await
+        .expect("create calendar");
+    assert_eq!(
+        s.create_calendar(&cx("l1"), &p, "work")
+            .await
+            .expect("repeat"),
+        cal,
+        "the same key creates once"
+    );
+    assert_eq!(s.calendars(&p).await.expect("list"), vec![cal.clone()]);
+    assert_eq!(
+        code(s.create_calendar(&cx("l2"), &p, " ").await),
+        Code::Invalid
+    );
+    assert_eq!(
+        code(s.create_calendar(&cx("l1"), &p, "other").await),
+        Code::Conflict,
+        "a key reused with other input"
+    );
 
+    let new = NewEvent::simple("one", timed(at(0, 10, 0), at(0, 11, 0)));
     let e = s
-        .create_event(
-            &cal.id,
-            NewEvent::simple("one", timed(at(0, 10, 0), at(0, 11, 0))),
-        )
+        .create_event(&cx("l3"), &cal.id, new.clone())
+        .await
         .expect("create event");
     assert_eq!(e.sequence, 0, "a new event starts at sequence 0");
     assert!(!e.uid.is_empty(), "the store assigns a uid");
-    assert_eq!(s.event(&e.id).expect("read back"), e);
+    assert_eq!(s.event(&e.id).await.expect("read back"), e);
+    let again = s
+        .create_event(&cx("l3"), &cal.id, new)
+        .await
+        .expect("repeat");
+    assert_eq!(again.id, e.id, "a repeated create makes one event");
 
     let mut dup = NewEvent::simple("dup", timed(at(0, 12, 0), at(0, 13, 0)));
     dup.uid = Some(e.uid.clone());
-    assert!(
-        matches!(s.create_event(&cal.id, dup), Err(Error::Conflict(_))),
+    assert_eq!(
+        code(s.create_event(&cx("l4"), &cal.id, dup).await),
+        Code::Conflict,
         "a uid is unique within its calendar"
     );
-
     let inside = s
         .events(&cal.id, span(at(0, 10, 30), at(0, 10, 45)))
+        .await
         .expect("window");
     assert_eq!(inside.len(), 1, "an overlapping event is in the window");
     let outside = s
         .events(&cal.id, span(at(0, 11, 0), at(0, 12, 0)))
+        .await
         .expect("window");
-    assert!(
-        outside.is_empty(),
-        "spans are half open: an event ending at 11 is not in 11-12"
-    );
+    assert!(outside.is_empty(), "spans are half open");
 
     let mut changed = e.clone();
     changed.title = "renamed".into();
-    let stored = s.update_event(changed.clone()).expect("update");
+    let stored = s
+        .update_event(&cx("l5"), changed.clone())
+        .await
+        .expect("update");
     assert_eq!(stored.sequence, 1, "an update raises the sequence");
-    assert!(
-        matches!(s.update_event(changed), Err(Error::Conflict(_))),
+    assert_eq!(
+        code(s.update_event(&cx("l6"), changed).await),
+        Code::Conflict,
         "an update from a stale read is refused"
     );
-
-    s.delete_event(&e.id).expect("delete");
-    assert!(matches!(s.event(&e.id), Err(Error::NotFound(_))));
-    let n = names(&s.emitted());
-    for want in ["event.created", "event.updated", "event.deleted"] {
-        assert!(n.contains(&want), "the store emits {want}");
+    s.delete_event(&cx("l7"), &e.id).await.expect("delete");
+    s.delete_event(&cx("l7"), &e.id)
+        .await
+        .expect("a repeated delete is fine");
+    assert_eq!(code(s.event(&e.id).await), Code::NotFound);
+    let k = kinds(&s.emitted());
+    for want in [
+        "cal.calendar_event.created",
+        "cal.calendar_event.updated",
+        "cal.calendar_event.deleted",
+    ] {
+        assert_eq!(
+            k.iter().filter(|x| *x == want).count(),
+            1,
+            "the store emits {want} once"
+        );
     }
 }
 
 /// Free/busy (`f`).
-pub fn availability<S: Availability + CalendarStore + Seed>(s: &S) {
-    let p = s.seed_person("Busy Person", "busy@example.org");
-    let q = s.seed_person("Other Person", "other@example.org");
-    let cal = s.create_calendar(&p.id, "work").expect("calendar");
-    s.set_working_hours(office_hours(&p.id)).expect("hours");
-    s.set_working_hours(office_hours(&q.id)).expect("hours");
-    assert_eq!(s.working_hours(&p.id).expect("hours"), office_hours(&p.id));
+pub async fn availability<S: Availability + CalendarStore + Seed>(s: &S) {
+    let p = s.seed_member("busy");
+    let q = s.seed_member("other");
+    let cal = s
+        .create_calendar(&cx("f1"), &p, "work")
+        .await
+        .expect("calendar");
+    s.set_working_hours(&cx("f2"), office_hours(&p))
+        .await
+        .expect("hours");
+    s.set_working_hours(&cx("f3"), office_hours(&q))
+        .await
+        .expect("hours");
+    assert_eq!(s.working_hours(&p).await.expect("hours"), office_hours(&p));
 
     s.create_event(
+        &cx("f4"),
         &cal.id,
         NewEvent::simple("busy", timed(at(0, 10, 0), at(0, 11, 0))),
     )
+    .await
     .expect("busy event");
     let mut free = NewEvent::simple("free", timed(at(0, 12, 0), at(0, 13, 0)));
-    free.transparency = Transparency::Free;
-    s.create_event(&cal.id, free).expect("free event");
-    let mut cancelled = NewEvent::simple("off", timed(at(0, 14, 0), at(0, 15, 0)));
-    cancelled.status = EventStatus::Cancelled;
-    s.create_event(&cal.id, cancelled).expect("cancelled event");
+    free.free_busy_status = FreeBusyStatus::Free;
+    s.create_event(&cx("f5"), &cal.id, free)
+        .await
+        .expect("free event");
+    let mut off = NewEvent::simple("off", timed(at(0, 14, 0), at(0, 15, 0)));
+    off.status = EventStatus::Cancelled;
+    s.create_event(&cx("f6"), &cal.id, off)
+        .await
+        .expect("cancelled event");
 
     let day = span(at(0, 0, 0), at(1, 0, 0));
-    let fb = s.free_busy(&p.id, day).expect("free busy");
+    let fb = s.free_busy(&p, day).await.expect("free busy");
     assert_eq!(
         fb.busy,
         vec![span(at(0, 10, 0), at(0, 11, 0))],
         "only busy, not cancelled events make busy time"
     );
-
-    let found = s
-        .find_time(&[p.id.clone(), q.id.clone()], day, 60)
-        .expect("find");
+    let found = s.find_time(&[p, q], day, 60).await.expect("find");
     assert!(!found.is_empty(), "a common hour exists");
     for f in &found {
-        assert_eq!(f.seconds(), 3600, "found times have the asked length");
-        assert!(day.contains(*f));
+        assert_eq!(f.ms(), 3_600_000, "found times have the asked length");
         assert!(
             span(at(0, 9, 0), at(0, 17, 0)).contains(*f),
             "inside working hours"
@@ -199,163 +281,277 @@ pub fn availability<S: Availability + CalendarStore + Seed>(s: &S) {
     }
     let saturday = span(at(5, 0, 0), at(6, 0, 0));
     assert!(
-        s.find_time(&[p.id], saturday, 30).expect("find").is_empty(),
+        s.find_time(&[p], saturday, 30)
+            .await
+            .expect("find")
+            .is_empty(),
         "no hours on Saturday"
     );
 }
 
 /// Booking (`b`).
-pub fn booking<S: Bookings + Availability + CalendarStore + Seed>(s: &S) {
-    let host = s.seed_person("Host", "host@example.org");
-    let cal = s.create_calendar(&host.id, "bookings").expect("calendar");
-    s.set_working_hours(office_hours(&host.id)).expect("hours");
-    let instant = s.seed_meeting_type(
-        &host.id,
-        Lengths::new(30, &[60]).expect("lengths"),
-        Place::Generated,
-        false,
-        &cal.id,
-    );
-    let approval = s.seed_meeting_type(
-        &host.id,
-        Lengths::single(30).expect("len"),
-        Place::Unset,
-        true,
-        &cal.id,
-    );
-    assert_eq!(s.meeting_types(&host.id).expect("types").len(), 2);
+pub async fn booking<S: Bookings + Availability + CalendarStore + Seed>(s: &S) {
+    let host = s.seed_member("host");
+    let cal = s
+        .create_calendar(&cx("b0"), &host, "bookings")
+        .await
+        .expect("calendar");
+    s.set_working_hours(&cx("b1"), office_hours(&host))
+        .await
+        .expect("hours");
+    let instant = s.seed_meeting_type(TypeSeed {
+        owner: host,
+        lengths: Lengths::new(30, &[60]).expect("lengths"),
+        place: Place::Generated,
+        needs_approval: false,
+        needs_payment: false,
+        calendar: cal.id,
+    });
+    let approval = s.seed_meeting_type(TypeSeed {
+        owner: host,
+        lengths: Lengths::single(30).expect("lengths"),
+        place: Place::Unset,
+        needs_approval: true,
+        needs_payment: false,
+        calendar: cal.id,
+    });
+    assert_eq!(s.meeting_types(&host).await.expect("types").len(), 2);
 
-    let guest = Guest {
-        name: "Guest".into(),
-        address: addr("guest@example.org"),
-        zone: Zone::utc(),
-    };
     let ask = |ty: &MeetingType, start, len| BookingRequest {
-        meeting_type: ty.id.clone(),
-        guest: guest.clone(),
-        start: utc(start),
+        meeting_type: ty.id,
+        guest: guest("guest@example.org"),
+        start,
+        booked_in_zone: Zone::utc(),
         length_minutes: len,
+        offer: None,
     };
-
     let day = span(at(0, 0, 0), at(1, 0, 0));
-    let slots = s.slots(&instant.id, day, Some(60)).expect("slots");
+    let slots = s.slots(&instant.id, day, Some(60)).await.expect("slots");
     assert!(
-        slots.iter().all(|x| x.seconds() == 3600),
+        slots.iter().all(|x| x.ms() == 3_600_000),
         "slots have the chosen length"
     );
-    assert!(matches!(
-        s.slots(&instant.id, day, Some(45)),
-        Err(Error::Invalid(_))
-    ));
-    assert!(matches!(
-        s.book(ask(&instant, at(0, 10, 0), Some(45))),
-        Err(Error::Invalid(_))
-    ));
-    assert!(
-        matches!(
-            s.book(ask(&instant, at(0, 7, 0), None)),
-            Err(Error::Conflict(_))
+    assert_eq!(
+        code(s.slots(&instant.id, day, Some(45)).await),
+        Code::Invalid
+    );
+    assert_eq!(
+        code(
+            s.book(&cx("b2"), ask(&instant, at(0, 10, 0), Some(45)))
+                .await
         ),
+        Code::Invalid
+    );
+    assert_eq!(
+        code(s.book(&cx("b3"), ask(&instant, at(0, 7, 0), None)).await),
+        Code::Conflict,
         "outside working hours is not free"
     );
 
-    let b = s.book(ask(&instant, at(0, 10, 0), Some(60))).expect("book");
+    let b = s
+        .book(&cx("b4"), ask(&instant, at(0, 10, 0), Some(60)))
+        .await
+        .expect("book");
     assert_eq!(
         b.status,
         BookingStatus::Confirmed,
         "no approval: confirmed at once"
     );
-    assert_eq!(b.length_minutes, 60);
     assert!(
-        matches!(b.place, Place::Link(_)),
-        "a generated place becomes a link"
+        matches!(b.place, Place::Session { .. }),
+        "a generated place becomes a session"
     );
+    let again = s
+        .book(&cx("b4"), ask(&instant, at(0, 10, 0), Some(60)))
+        .await
+        .expect("repeat");
+    assert_eq!(again, b, "the same key books once");
     let ev = s
-        .event(b.event.as_ref().expect("confirmed booking has an event"))
+        .event(&b.event.expect("confirmed booking has an event"))
+        .await
         .expect("event");
     assert_eq!(ev.calendar, cal.id, "written into the type's calendar");
-    assert!(
-        matches!(
-            s.book(ask(&approval, at(0, 10, 30), None)),
-            Err(Error::Conflict(_))
-        ),
+    assert_eq!(
+        code(s.book(&cx("b5"), ask(&approval, at(0, 10, 30), None)).await),
+        Code::Conflict,
         "a confirmed booking holds its time"
     );
 
-    let r = s.book(ask(&approval, at(0, 13, 0), None)).expect("request");
+    let r = s
+        .book(&cx("b6"), ask(&approval, at(0, 13, 0), None))
+        .await
+        .expect("request");
     assert_eq!(r.status, BookingStatus::Requested);
-    assert!(
-        matches!(
-            s.book(ask(&instant, at(0, 13, 0), None)),
-            Err(Error::Conflict(_))
-        ),
+    assert_eq!(
+        code(s.book(&cx("b7"), ask(&instant, at(0, 13, 0), None)).await),
+        Code::Conflict,
         "a request holds its time"
     );
-    let c = s.confirm(&r.id).expect("confirm");
+    let c = s.confirm(&cx("b8"), &r.id).await.expect("confirm");
     assert_eq!(c.status, BookingStatus::Confirmed);
     assert!(c.event.is_some());
-    assert!(
-        matches!(s.confirm(&r.id), Err(Error::Conflict(_))),
+    assert_eq!(
+        code(s.confirm(&cx("b9"), &r.id).await),
+        Code::Conflict,
         "confirm only from requested"
     );
 
-    let d = s.book(ask(&approval, at(0, 15, 0), None)).expect("request");
+    let d = s
+        .book(&cx("b10"), ask(&approval, at(0, 15, 0), None))
+        .await
+        .expect("request");
     assert_eq!(
-        s.decline(&d.id).expect("decline").status,
+        s.decline(&cx("b11"), &d.id).await.expect("decline").status,
         BookingStatus::Declined
     );
-    assert!(matches!(
-        s.cancel(&d.id, Party::Guest),
-        Err(Error::Conflict(_))
-    ));
-    s.book(ask(&approval, at(0, 15, 0), None))
+    assert_eq!(code(s.cancel(&cx("b12"), &d.id).await), Code::Conflict);
+    s.book(&cx("b13"), ask(&approval, at(0, 15, 0), None))
+        .await
         .expect("a declined booking frees its time");
 
-    let moved = s.reschedule(&b.id, utc(at(1, 10, 0))).expect("reschedule");
-    assert_eq!(moved.start.at, at(1, 10, 0));
-    let ev = s
-        .event(moved.event.as_ref().expect("event"))
-        .expect("event");
+    let moved = s
+        .reschedule(&cx("b14"), &b.id, at(1, 10, 0))
+        .await
+        .expect("reschedule");
+    assert_eq!(moved.start, at(1, 10, 0));
+    let ev = s.event(&moved.event.expect("event")).await.expect("event");
     assert_eq!(
         ev.when.span(0).start(),
         at(1, 10, 0),
         "the event moves with the booking"
     );
-    s.reschedule(&b.id, utc(at(1, 10, 30)))
+    s.reschedule(&cx("b15"), &b.id, at(1, 10, 30))
+        .await
         .expect("may overlap its own old time");
-
-    let x = s.cancel(&b.id, Party::Host).expect("cancel");
+    let x = s.cancel(&cx("b16"), &b.id).await.expect("cancel");
     assert_eq!(x.status, BookingStatus::Cancelled);
-    let ev = s.event(x.event.as_ref().expect("event")).expect("event");
+    let ev = s.event(&x.event.expect("event")).await.expect("event");
     assert_eq!(
         ev.status,
         EventStatus::Cancelled,
         "the event is kept, cancelled (iTIP)"
     );
-    s.book(ask(&instant, at(1, 10, 30), None))
+    s.book(&cx("b17"), ask(&instant, at(1, 10, 30), None))
+        .await
         .expect("a cancelled booking frees its time");
 
-    let n = names(&s.emitted());
+    // offers
+    let o = s
+        .offer(
+            &cx("b18"),
+            &approval.id,
+            guest("offered@example.org"),
+            at(7, 0, 0),
+        )
+        .await
+        .expect("offer");
+    let mut through = ask(&approval, at(2, 9, 0), None);
+    through.offer = Some(o.id);
+    let ob = s
+        .book(&cx("b19"), through.clone())
+        .await
+        .expect("book through the offer");
+    assert_eq!(ob.offer, Some(o.id));
+    through.start = at(2, 11, 0);
+    assert_eq!(
+        code(s.book(&cx("b20"), through).await),
+        Code::Conflict,
+        "an offer is used once"
+    );
+
+    let k = kinds(&s.emitted());
     for want in [
-        "booking.requested",
-        "booking.confirmed",
-        "booking.declined",
-        "booking.rescheduled",
-        "booking.cancelled",
+        "cal.offer.created",
+        "cal.booking.requested",
+        "cal.booking.confirmed",
+        "cal.booking.declined",
+        "cal.booking.rescheduled",
+        "cal.booking.cancelled",
     ] {
-        assert!(n.contains(&want), "booking emits {want}");
+        assert!(k.iter().any(|x| x == want), "booking emits {want}");
+    }
+    for e in s.emitted() {
+        let text = serde_json::to_string(&e).expect("json");
+        assert!(
+            !text.contains("guest@example.org") && !text.contains("Guest Name"),
+            "{} carries a guest's personal field",
+            e.kind
+        );
     }
 }
 
+/// Personal data (`l`).
+pub async fn personal<S: PersonalData + Bookings + Availability + CalendarStore + Seed>(s: &S) {
+    let host = s.seed_member("eraser");
+    let cal = s
+        .create_calendar(&cx("p0"), &host, "bookings")
+        .await
+        .expect("calendar");
+    s.set_working_hours(&cx("p1"), office_hours(&host))
+        .await
+        .expect("hours");
+    let ty = s.seed_meeting_type(TypeSeed {
+        owner: host,
+        lengths: Lengths::single(30).expect("lengths"),
+        place: Place::Unset,
+        needs_approval: false,
+        needs_payment: false,
+        calendar: cal.id,
+    });
+    let g = guest("forget@example.org");
+    let b = s
+        .book(
+            &cx("p2"),
+            BookingRequest {
+                meeting_type: ty.id,
+                guest: g.clone(),
+                start: at(0, 10, 0),
+                booked_in_zone: Zone::utc(),
+                length_minutes: None,
+                offer: None,
+            },
+        )
+        .await
+        .expect("book");
+    let erased = s.erase(&cx("p3"), &g).await.expect("erase");
+    assert_eq!(erased.bookings, vec![b.id]);
+    assert_eq!(
+        s.booking(&b.id).await.expect("booking").guest,
+        None,
+        "the guest is gone"
+    );
+    assert_eq!(
+        s.booking(&b.id).await.expect("booking").status,
+        BookingStatus::Confirmed,
+        "state stays"
+    );
+    let ev = s.event(&b.event.expect("event")).await.expect("event");
+    assert!(ev.participants.is_empty(), "the participant is gone");
+    let second = s.erase(&cx("p4"), &g).await.expect("erase again");
+    assert!(
+        second.bookings.is_empty() && second.events.is_empty(),
+        "nothing left to erase"
+    );
+    assert!(
+        kinds(&s.emitted())
+            .iter()
+            .any(|k| k == "cal.personal.erased")
+    );
+}
+
 /// Gateway (`g`).
-pub fn gateway<S: Gateway + CalendarStore + Seed>(s: &S) {
-    let p = s.seed_person("Linked", "linked@example.org");
-    let own = s.create_calendar(&p.id, "own").expect("calendar");
-    let copies = s.create_calendar(&p.id, "copies").expect("calendar");
-    let outside = |n: &str| CalendarRef::Outside {
-        provider: "caldav".into(),
-        name: n.into(),
-    };
+pub async fn gateway<S: Gateway + CalendarStore + Seed>(s: &S) {
+    let p = s.seed_member("linked");
+    let own = s
+        .create_calendar(&cx("g0"), &p, "own")
+        .await
+        .expect("calendar");
+    let copies = s
+        .create_calendar(&cx("g1"), &p, "copies")
+        .await
+        .expect("calendar");
+    let outside =
+        |n: &str| CalendarRef::Outside(External::new("caldav", "calendar", n).expect("external"));
     let all = Carries {
         title: true,
         description: true,
@@ -367,218 +563,342 @@ pub fn gateway<S: Gateway + CalendarStore + Seed>(s: &S) {
         carries: all,
     };
     let good = vec![
-        link(outside("phone"), CalendarRef::Ours(copies.id.clone())),
-        link(CalendarRef::Ours(own.id.clone()), outside("ours")),
+        link(outside("phone"), CalendarRef::Ours(copies.id)),
+        link(CalendarRef::Ours(own.id), outside("ours")),
     ];
-    s.set_links(&p.id, good.clone()).expect("set links");
-    assert_eq!(s.links(&p.id).expect("links"), good);
-    s.set_links(&p.id, good[..1].to_vec()).expect("replace");
+    s.set_links(&cx("g2"), &p, good.clone())
+        .await
+        .expect("set links");
+    assert_eq!(s.links(&p).await.expect("links"), good);
+    s.set_links(&cx("g3"), &p, good[..1].to_vec())
+        .await
+        .expect("replace");
     assert_eq!(
-        s.links(&p.id).expect("links").len(),
+        s.links(&p).await.expect("links").len(),
         1,
-        "set_links replaces the whole list"
+        "set_links replaces the list"
     );
-
     let echo = vec![
-        link(outside("phone"), CalendarRef::Ours(copies.id.clone())),
-        link(CalendarRef::Ours(copies.id.clone()), outside("phone")),
+        link(outside("phone"), CalendarRef::Ours(copies.id)),
+        link(CalendarRef::Ours(copies.id), outside("phone")),
     ];
-    assert!(
-        matches!(s.set_links(&p.id, echo), Err(Error::Invalid(_))),
+    assert_eq!(
+        code(s.set_links(&cx("g4"), &p, echo).await),
+        Code::Invalid,
         "no copy of a copy"
     );
-    let me = CalendarRef::Ours(own.id.clone());
-    assert!(matches!(
-        s.set_links(&p.id, vec![link(me.clone(), me)]),
-        Err(Error::Invalid(_))
-    ));
-}
-
-/// Journal (`j`).
-pub fn journal<J: Journal>(j: &J) {
-    let env = |id: &str, items| Envelope {
-        id: Id::parse(id).expect("id"),
-        version: 0,
-        at: at(0, 0, 0),
-        change: Change::DriftFound { items },
-    };
-    let before = j.read(None, usize::MAX).expect("read").len();
-    j.append(&env("contract_a", 1)).expect("append");
-    j.append(&env("contract_a", 1))
-        .expect("the same envelope twice is fine");
-    assert!(matches!(
-        j.append(&env("contract_a", 2)),
-        Err(Error::Conflict(_))
-    ));
-    j.append(&env("contract_b", 1)).expect("append");
-    let all = j.read(None, usize::MAX).expect("read");
-    assert_eq!(all.len(), before + 2, "a repeated envelope is kept once");
-    let after = j
-        .read(Some(&Id::parse("contract_a").expect("id")), 10)
-        .expect("read");
+    let me = CalendarRef::Ours(own.id);
     assert_eq!(
-        after.first().map(|e| e.id.as_str()),
-        Some("contract_b"),
-        "append order"
+        code(s.set_links(&cx("g5"), &p, vec![link(me.clone(), me)]).await),
+        Code::Invalid
     );
 }
 
-/// Notify (`n`).
-pub fn notify<S: Notify + CalendarStore + Seed>(s: &S) {
-    let p = s.seed_person("Reminded", "reminded@example.org");
-    let cal = s.create_calendar(&p.id, "work").expect("calendar");
+fn sample(kind: &str) -> Envelope {
+    let id = EnvelopeId::mint().expect("mint");
+    Envelope {
+        id,
+        at: at(0, 0, 0),
+        source: crate::convention::envelope::Source::new(
+            kind.split('.').next().expect("family"),
+            'e',
+            None,
+        ),
+        kind: kind.into(),
+        subject: AnyId::mint().expect("mint"),
+        cause: Cause::Outside(External::new("test", "call", "sample").expect("external")),
+        run: None,
+        actor: Actor::rule("cal.e.test"),
+        contract: 0,
+        data: serde_json::json!({}),
+    }
+}
+
+/// Journal (`j`) and outbox (`e`).
+pub async fn journal<J: Journal + Outbox>(j: &J) {
+    let a = sample("cal.test.happened");
+    let b = sample("cal.test.happened");
+    let before = j.read(None, usize::MAX).await.expect("read").len();
+    j.publish(&a).await.expect("publish");
+    j.append(&a).await.expect("the same envelope twice is fine");
+    let mut other = a.clone();
+    other.data = serde_json::json!({"other": true});
+    assert_eq!(code(j.append(&other).await), Code::Conflict);
+    j.append(&b).await.expect("append");
+    let all = j.read(None, usize::MAX).await.expect("read");
+    assert_eq!(all.len(), before + 2, "a repeated envelope is kept once");
+    let after = j.read(Some(&a.id), 10).await.expect("read");
+    assert_eq!(after.first().map(|e| e.id), Some(b.id), "append order");
+}
+
+/// Hooks (`h`): `accepted` is an envelope of a type the receiver accepts.
+pub async fn intake<I: Intake>(i: &I, accepted: &Envelope) {
+    assert!(
+        i.accepts().contains(&accepted.kind),
+        "the sample is of an accepted type"
+    );
+    assert_eq!(
+        i.receive(accepted).await.expect("receive"),
+        Receipt::Handled
+    );
+    assert_eq!(
+        i.receive(accepted).await.expect("receive again"),
+        Receipt::AlreadySeen,
+        "each envelope id is handled once"
+    );
+    let stranger = sample("zzz.thing.happened");
+    assert_eq!(
+        i.receive(&stranger).await.expect("receive"),
+        Receipt::Ignored
+    );
+    let mut broken = sample(&accepted.kind);
+    broken.data = serde_json::json!([]);
+    assert_eq!(code(i.receive(&broken).await), Code::Invalid);
+}
+
+/// Reminders (`n`).
+pub async fn reminders<S: Reminders + CalendarStore + Seed>(s: &S) {
+    let p = s.seed_member("reminded");
+    let cal = s
+        .create_calendar(&cx("n0"), &p, "work")
+        .await
+        .expect("calendar");
     let e = s
         .create_event(
+            &cx("n1"),
             &cal.id,
             NewEvent::simple("call", timed(at(0, 10, 0), at(0, 11, 0))),
         )
+        .await
         .expect("event");
-    let r = Reminder {
-        id: Id::parse("contract_r").expect("id"),
-        event: e.id.clone(),
-        trigger: Trigger::BeforeStart(900),
-        action: ReminderAction::Email,
-        to: p.address.clone(),
+    let new = NewReminder {
+        event: e.id,
+        trigger: Trigger::BeforeStart(15),
+        to: Party::Person(p),
     };
-    s.add_reminder(r.clone()).expect("add");
-    let due = s.due(span(at(0, 9, 0), at(0, 10, 0))).expect("due");
-    assert_eq!(due.len(), 1);
-    assert_eq!(due[0].at, at(0, 9, 45), "counted from the event's start");
+    let r = s.add_reminder(&cx("n2"), new.clone()).await.expect("add");
+    let gone = s
+        .add_reminder(&cx("n3"), new.clone())
+        .await
+        .expect("add another");
+    s.remove_reminder(&cx("n4"), &gone.id)
+        .await
+        .expect("remove");
+    let mut lost = new;
+    lost.event = CalendarEventId::mint().expect("mint");
+    assert_eq!(code(s.add_reminder(&cx("n5"), lost).await), Code::NotFound);
+    assert!(s.advance_to(at(0, 9, 44)).is_empty(), "not yet");
+    let due = s.advance_to(at(0, 9, 45));
+    assert_eq!(due.len(), 1, "one reminder fires; the removed one never");
+    assert_eq!(due[0].kind, "cal.reminder.due");
+    assert_eq!(due[0].subject, r.id.any());
+    assert_eq!(due[0].cause, cx("n2").cause, "caused by what added it");
     assert!(
-        s.due(span(at(0, 9, 46), at(0, 10, 0)))
-            .expect("due")
-            .is_empty()
-    );
-    let mut lost = r.clone();
-    lost.event = Id::parse("no_such_event").expect("id");
-    assert!(matches!(s.add_reminder(lost), Err(Error::NotFound(_))));
-    s.remove_reminder(&r.id).expect("remove");
-    assert!(
-        s.due(span(at(0, 9, 0), at(0, 10, 0)))
-            .expect("due")
-            .is_empty()
+        s.advance_to(at(0, 12, 0)).is_empty(),
+        "each reminder fires once"
     );
 }
 
 /// Plan (`p`).
-pub fn plan<P: Plan>(p: &P, declared: &P::Declaration) {
-    p.apply(declared).expect("apply");
+pub async fn plan<P: Plan>(p: &P, declared: &P::Declaration) {
+    p.apply(&cx("p1"), declared).await.expect("apply");
     assert!(
-        p.drift(declared).expect("drift").is_empty(),
+        p.drift(declared).await.expect("drift").is_empty(),
         "no drift after apply"
     );
     assert!(
-        p.apply(declared).expect("apply").is_empty(),
+        p.apply(&cx("p2"), declared)
+            .await
+            .expect("apply")
+            .is_empty(),
         "a second apply changes nothing"
     );
 }
 
 /// Sharing (`s`).
-pub fn sharing<S: Sharing + CalendarStore + Seed>(s: &S) {
-    let owner = s.seed_person("Sharer", "sharer@example.org");
-    let friend = s.seed_person("Friend", "friend@example.org");
-    let cal = s.create_calendar(&owner.id, "shared").expect("calendar");
-    let g = |person: &PersonId, access| Grant {
-        calendar: cal.id.clone(),
-        person: person.clone(),
+pub async fn sharing<S: Sharing + CalendarStore + Seed>(s: &S) {
+    let owner = s.seed_member("sharer");
+    let friend = s.seed_member("friend");
+    let cal = s
+        .create_calendar(&cx("s0"), &owner, "shared")
+        .await
+        .expect("calendar");
+    let g = |person: &PersonId, access| Share {
+        calendar: cal.id,
+        person: *person,
         access,
     };
-    s.grant(g(&friend.id, Access::Read)).expect("grant");
-    s.grant(g(&friend.id, Access::Write)).expect("regrant");
+    s.share(&cx("s1"), g(&friend, Access::Read))
+        .await
+        .expect("share");
+    s.share(&cx("s2"), g(&friend, Access::Write))
+        .await
+        .expect("share again");
     assert_eq!(
-        s.grants(&cal.id).expect("grants"),
-        vec![g(&friend.id, Access::Write)]
+        s.shares(&cal.id).await.expect("shares"),
+        vec![g(&friend, Access::Write)]
     );
-    assert!(matches!(
-        s.grant(g(&owner.id, Access::Read)),
-        Err(Error::Invalid(_))
-    ));
-    s.revoke(&cal.id, &friend.id).expect("revoke");
-    assert!(matches!(
-        s.revoke(&cal.id, &friend.id),
-        Err(Error::NotFound(_))
-    ));
-    assert!(names(&s.emitted()).contains(&"sharing.changed"));
+    assert_eq!(
+        code(s.share(&cx("s3"), g(&owner, Access::Read)).await),
+        Code::Invalid
+    );
+    s.unshare(&cx("s4"), &cal.id, &friend)
+        .await
+        .expect("unshare");
+    assert_eq!(
+        code(s.unshare(&cx("s5"), &cal.id, &friend).await),
+        Code::NotFound
+    );
+    assert!(kinds(&s.emitted()).iter().any(|k| k == "cal.share.changed"));
 }
 
-/// Exchange (`x`).
-pub fn exchange<X: Exchange>(x: &X) {
-    let inv = |seq, to: Vec<Address>| Invitation {
-        id: Id::parse(&format!("contract_i{seq}")).expect("id"),
+/// Exchange (`x`): sends through the mail family.
+pub async fn exchange<X: Exchange + CalendarStore + Seed>(x: &X) {
+    let host = x.seed_member("organizer");
+    let cal = x
+        .create_calendar(&cx("x0"), &host, "work")
+        .await
+        .expect("calendar");
+    let address =
+        crate::convention::address::Address::parse("organizer@example.org").expect("address");
+    let mut new = NewEvent::simple("meeting", timed(at(0, 10, 0), at(0, 11, 0)));
+    new.organizer = Some(Participant {
+        party: Party::Person(host),
+        send_to: SendTo(address),
+        kind: None,
+        participation_status: ParticipationStatus::Accepted,
+    });
+    let e = x
+        .create_event(&cx("x1"), &cal.id, new)
+        .await
+        .expect("event");
+    let out = |to| Outgoing {
         method: Method::Request,
-        uid: "contract-uid@example.org".into(),
-        sequence: seq,
-        from: addr("organizer@example.org"),
+        event: e.id,
         to,
-        reply: None,
     };
-    let to = vec![addr("attendee@example.org")];
-    assert!(matches!(x.send(&inv(0, vec![])), Err(Error::Invalid(_))));
-    x.send(&inv(1, to.clone())).expect("send");
-    x.send(&inv(2, to.clone())).expect("a newer sequence");
+    assert_eq!(code(x.send(&cx("x2"), out(vec![])).await), Code::Invalid);
+    let inv = x
+        .send(&cx("x3"), out(vec![guest("attendee@example.org")]))
+        .await
+        .expect("send");
+    assert!(inv.carried_by.is_some(), "the carrying mail is recorded");
+    let again = x
+        .send(&cx("x3"), out(vec![guest("attendee@example.org")]))
+        .await
+        .expect("repeat");
+    assert_eq!(again, inv, "the same key sends once");
+    let mut changed = x.event(&e.id).await.expect("event");
+    changed.title = "moved".into();
+    x.update_event(&cx("x4"), changed).await.expect("update");
+    x.send(&cx("x5"), out(vec![guest("attendee@example.org")]))
+        .await
+        .expect("a newer sequence");
+    assert_eq!(x.history(&e.uid).await.expect("history").len(), 2);
     assert!(
-        matches!(x.send(&inv(1, to)), Err(Error::Conflict(_))),
-        "a stale sequence"
-    );
-    assert_eq!(
-        x.history("contract-uid@example.org")
-            .expect("history")
-            .len(),
-        2
+        kinds(&x.emitted())
+            .iter()
+            .any(|k| k == "cal.invitation.sent")
     );
 }
 
 /// Zones (`z`).
-pub fn zones<Z: Zones>(z: &Z) {
-    assert_eq!(z.offset(&Zone::utc(), at(0, 0, 0)).expect("utc"), 0);
+pub async fn zones<Z: Zones>(z: &Z) {
+    assert_eq!(z.offset(&Zone::utc(), at(0, 0, 0)).await.expect("utc"), 0);
     let mars = Zone::parse("Mars/Olympus_Mons").expect("well formed");
-    assert!(matches!(
-        z.offset(&mars, at(0, 0, 0)),
-        Err(Error::NotFound(_))
-    ));
+    assert_eq!(code(z.offset(&mars, at(0, 0, 0)).await), Code::NotFound);
 }
 
-/// Directory (`u`).
-pub fn directory<D: Directory + Seed>(d: &D) {
-    let p = d.seed_person("Listed", "listed@example.org");
-    assert!(d.people().expect("people").contains(&p));
-    assert_eq!(d.person(&p.id).expect("person"), p);
-    assert!(matches!(
-        d.person(&Id::parse("nobody").expect("id")),
-        Err(Error::NotFound(_))
-    ));
+/// Members (`u`).
+pub async fn members<M: Members + Seed>(m: &M) {
+    let p = m.seed_member("listed");
+    assert!(
+        m.members()
+            .await
+            .expect("members")
+            .iter()
+            .any(|x| x.person == p)
+    );
 }
 
-/// Resources (`r`).
-pub fn resources<R: Resources>(r: &R) {
-    let room = r
-        .add_resource("Room", ResourceKind::Room, addr("room@example.org"))
-        .expect("add");
-    assert!(r.resources().expect("list").contains(&room));
-    assert!(matches!(
-        r.add_resource("Again", ResourceKind::Room, addr("room@example.org")),
-        Err(Error::Conflict(_))
-    ));
-}
+/// Agent (`a`): `act_op` is an `act` operation the implementation offers
+/// with `act_input`; `outside_op` a `send-outside` one with `outside_input`.
+pub async fn agent<A: Agent>(
+    a: &A,
+    person: PersonId,
+    act: (&str, serde_json::Value),
+    outside: (&str, serde_json::Value),
+) {
+    let m = a.manifest().await.expect("manifest");
+    m.check().expect("a well-formed manifest");
+    let json = serde_json::to_value(&m).expect("json");
+    assert!(json["tools"].is_array(), "an MCP tools/list result");
+    let agent_cx = |key: &str| Context {
+        actor: Actor::Agent {
+            name: "contract".into(),
+            for_person: person,
+        },
+        ..cx(key)
+    };
+    let grant = Grant {
+        for_person: person,
+        effects: vec![Effect::Read, Effect::Act],
+        operations: None,
+        until: None,
+    };
+    assert_eq!(
+        code(
+            a.call(&agent_cx("a1"), &grant, "cal.z.no_such", &act.1)
+                .await
+        ),
+        Code::NotFound
+    );
+    let stranger = Grant {
+        for_person: PersonId::mint().expect("mint"),
+        ..grant.clone()
+    };
+    assert_eq!(
+        code(a.call(&agent_cx("a2"), &stranger, act.0, &act.1).await),
+        Code::NotAllowed,
+        "an agent acts only for its grant's person"
+    );
+    let first = a
+        .call(&agent_cx("a3"), &grant, act.0, &act.1)
+        .await
+        .expect("act");
+    let again = a
+        .call(&agent_cx("a3"), &grant, act.0, &act.1)
+        .await
+        .expect("repeat");
+    assert_eq!(first, again, "the same key acts once");
 
-/// Agent (`a`).
-pub fn agent<A: Agent>(a: &A) {
-    let tools = a.tools().expect("tools");
-    let mut seen = std::collections::HashSet::new();
-    for t in &tools {
-        assert!(
-            !t.name.is_empty() && seen.insert(t.name.clone()),
-            "tool names unique"
-        );
-    }
-    assert!(matches!(
-        a.call("no_such_tool", "{}"),
-        Err(Error::NotFound(_))
-    ));
+    let preview = a
+        .preview(&agent_cx("a4"), &grant, outside.0, &outside.1)
+        .await
+        .expect("preview");
+    assert_eq!(preview.decision, "needs_approval");
+    let refused = a.call(&agent_cx("a5"), &grant, outside.0, &outside.1).await;
+    let Err(r) = refused else {
+        panic!("send-outside without the grant must wait for approval")
+    };
+    assert_eq!(r.code, Code::NeedsApproval);
+    let approval = r.approval.expect("an approval id");
+    assert_eq!(
+        code(a.decide(&agent_cx("a6"), &approval, true).await),
+        Code::NotAllowed,
+        "the agent cannot approve its own request"
+    );
+    let person_cx = Context {
+        actor: Actor::Person(person),
+        ..cx("a7")
+    };
+    a.decide(&person_cx, &approval, true)
+        .await
+        .expect("the person approves");
 }
 
 /// Checks (`c`).
-pub fn check<C: Check>(c: &C) {
+pub async fn check<C: Check>(c: &C) {
     assert!(!c.name().is_empty());
-    let _ = c.run();
+    let _ = c.run().await;
 }

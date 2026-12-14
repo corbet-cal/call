@@ -1,27 +1,28 @@
 //! The calendar family's contract.
 //!
-//! This crate is the shared library of the calendar family. It holds:
+//! This crate is the library piece of the calendar family (`cal` + `l`).
+//! It holds:
 //!
-//! * the family's nouns ([`noun`], [`time`], [`id`]): what a person,
-//!   calendar, event, booking and the rest ARE, in our own form;
-//! * the central calendar interface ([`store::CalendarStore`]) every slot
-//!   reads and writes events through;
-//! * one interface per slot `a` to `z` ([`slots`]), each a Rust trait that
-//!   says what the slot offers to the rest of the system;
-//! * the hooks: the change events a slot emits ([`change`]);
-//! * an in-memory stand-in that implements every decided interface
-//!   ([`memory`]);
-//! * contract tests, generic over the interfaces, that every implementation
-//!   must pass ([`contract`]).
+//! * the house convention as the calendar family implements it
+//!   ([`convention`]): ids, time, addresses, parties, product ids, the
+//!   event envelope and the agent conventions, each on the industry
+//!   standard the owner ruled (`CONVENTIONS.md`); it holds no calendar idea;
+//! * the family's nouns ([`noun`], [`time`], [`id`]);
+//! * the central calendar interface ([`store::CalendarStore`]) and the
+//!   erasure of personal fields ([`store::PersonalData`]);
+//! * one module per slot ([`slots`]): the operations each slot offers and
+//!   the operations of other families it calls;
+//! * the events the slots emit ([`change`]);
+//! * an in-memory stand-in for tests ([`memory`]) and contract tests
+//!   ([`contract`]) every implementation must pass.
 //!
-//! The rule of the family: nothing outside a slot's own adapter ever speaks
-//! to the product behind it. Other code speaks these nouns, these traits and
-//! these events, so a product can be replaced without breaking what is built
-//! on it.
+//! Nothing outside a slot's own adapter speaks to the product behind it.
+//! Other families call the slots' published operations and react to the
+//! family's events; this family does the same to theirs.
 
 pub mod change;
 pub mod contract;
-pub mod error;
+pub mod convention;
 pub mod id;
 pub mod memory;
 pub mod noun;
@@ -29,11 +30,14 @@ pub mod slots;
 pub mod store;
 pub mod time;
 
-pub use error::{Error, Result};
+pub use convention::Result;
+pub use convention::agent::{Code, Refusal};
 
-/// The version of the contract. Events carry its major part; an
-/// implementation states the version it passes the contract tests for.
+/// The version of the contract.
 pub const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The major version events and manifests carry (0 until 1.0).
+pub const CONTRACT_MAJOR: u16 = 0;
 
 /// How settled a slot's interface is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +45,8 @@ pub enum Stability {
     /// Operations are written down and tested; they may still change
     /// before 1.0, with a version bump.
     Draft,
-    /// Only the promise is written down; no operations are decided yet.
+    /// Only the promise is written down; operations are written when
+    /// something first needs them.
     Unstable,
     /// The letter carries no trait (the library itself, the private why).
     NoInterface,
@@ -122,9 +127,11 @@ impl Slot {
     /// What the slot promises to the rest of the system, in one sentence.
     pub fn promise(self) -> &'static str {
         match self {
-            Slot::A => "Agents can read and act on calendars and bookings through named tools.",
+            Slot::A => {
+                "Agents and people use the family's operations through one manifest, within a grant, with previews and approvals."
+            }
             Slot::B => {
-                "People outside can book a meeting type at a free time; bookings move through requested, confirmed, declined, expired, cancelled."
+                "People outside can book a meeting type at a free time, directly or through an offer; bookings move through requested, confirmed, declined, expired, cancelled."
             }
             Slot::C => "Checks and canaries prove end to end that the family works.",
             Slot::D => "The desktop bar shows what is next.",
@@ -133,13 +140,15 @@ impl Slot {
             }
             Slot::F => "Working hours, free and busy time, and finding a common free time.",
             Slot::G => "Outside calendars are copied into ours and ours out, by declared links.",
-            Slot::H => "Things happening elsewhere can create calendar events.",
+            Slot::H => "Other families' events arrive here and are handled once each.",
             Slot::I => "Calendars from files, feeds and old systems come in.",
             Slot::J => "Our own lasting record of the changes that matter, in our format.",
             Slot::K => {
                 "The state of the credentials the family holds for outside calendars, never their values."
             }
-            Slot::L => "The nouns, the central calendar interface and the contract itself.",
+            Slot::L => {
+                "The convention, the nouns, the central calendar interface and the contract itself."
+            }
             Slot::M => "Health and counts of the family, for alerts.",
             Slot::N => "Reminders and agendas reach people at the right time.",
             Slot::O => "Read-only calendars we publish to others.",
@@ -148,10 +157,12 @@ impl Slot {
             Slot::R => "Rooms and equipment are calendar users that can be booked.",
             Slot::S => "Calendars are shared with people at a level of access.",
             Slot::T => "To-dos with dates.",
-            Slot::U => "Who the people are and which calendars they get.",
+            Slot::U => "Which of our members get which calendars and rights.",
             Slot::V => "Duplicates and lost invitations are found.",
             Slot::W => "People see and edit calendars in a browser.",
-            Slot::X => "Invitations go to and come from outside, by the iTIP rules.",
+            Slot::X => {
+                "Invitations go to and come from outside, by the iTIP rules, carried by the mail family."
+            }
             Slot::Y => "The concepts and the reasons; private prose, not code.",
             Slot::Z => "Time zones, holidays and regional calendars.",
         }
@@ -162,11 +173,11 @@ impl Slot {
         match self {
             Slot::L | Slot::Y => Stability::NoInterface,
             Slot::D
-            | Slot::H
             | Slot::I
             | Slot::M
             | Slot::O
             | Slot::Q
+            | Slot::R
             | Slot::T
             | Slot::V
             | Slot::W => Stability::Unstable,

@@ -1,63 +1,57 @@
-//! The in-memory stand-in: one value that implements every decided
-//! interface of the family, for tests and for slots nothing serves yet.
+//! The in-memory stand-in: one value that implements the decided
+//! interfaces of the family, FOR TESTS ONLY. It is never deployed: a slot
+//! that real data passes through needs a durable implementation.
 //!
-//! It keeps everything in memory behind one lock. It knows the rules of
-//! only these zones: `UTC`, `Etc/UTC`, `Etc/GMT` and `Etc/GMT+N` /
-//! `Etc/GMT-N` (fixed offsets, the IANA sign convention: `Etc/GMT-1` is one
-//! hour EAST of UTC). Any other zone is `Unavailable` where rules are
-//! needed. All-day events are read in their calendar owner's zone.
+//! It keeps everything behind one lock and never holds the lock across a
+//! call to another family. It knows the rules of only these zones: `UTC`,
+//! `Etc/UTC`, `Etc/GMT` and `Etc/GMT+N` / `Etc/GMT-N` (fixed offsets, IANA
+//! sign convention: `Etc/GMT-1` is one hour EAST of UTC). Another zone is
+//! `unavailable` where rules are needed.
+//!
+//! Other families are type parameters: a [`PlaceProvider`] (the studio)
+//! and a [`MailSend`] (mail). The defaults, [`StandinPlaces`] and
+//! [`StandinMail`], answer without emitting anything.
 
-use crate::change::{Change, Envelope, Party};
+use crate::change::{BookingState, Change};
+use crate::contract::Seed;
+use crate::convention::agent::{
+    Approval, ApprovalId, Context, Decision, Effect, Grant, Manifest, OperationSpec, Preview,
+    Refusal,
+};
+use crate::convention::envelope::{Actor, Cause, Envelope};
+use crate::convention::external::External;
+use crate::convention::id::AnyId;
+use crate::convention::party::Party;
 use crate::id::*;
 use crate::noun::*;
-use crate::slots::a::{Agent, ToolSpec};
-use crate::slots::b::{BookingRequest, Bookings};
+use crate::slots::a::Agent;
+use crate::slots::b::{BookingRequest, Bookings, PlaceGrant, PlaceProvider, PlaceRequest};
 use crate::slots::c::{Check, Outcome};
-use crate::slots::e::ChangeSink;
+use crate::slots::e::Outbox;
 use crate::slots::f::Availability;
 use crate::slots::g::{CalendarRef, Gateway, SyncLink};
 use crate::slots::j::Journal;
 use crate::slots::k::{Credential, Keys};
-use crate::slots::n::{Due, Notify};
+use crate::slots::n::{NewReminder, Reminders};
 use crate::slots::p::{Drift, Plan};
-use crate::slots::r::Resources;
 use crate::slots::s::Sharing;
-use crate::slots::u::Directory;
-use crate::slots::x::Exchange;
+use crate::slots::u::{Member, Members};
+use crate::slots::x::{Exchange, Mail, MailSend, Outgoing};
 use crate::slots::z::Zones;
-use crate::store::CalendarStore;
-use crate::time::{Date, Instant, Span, When, Zone, ZonedTime, merge};
-use crate::{CONTRACT_VERSION, Error, Result};
+use crate::store::{CalendarStore, Erasure, PersonalData};
+use crate::time::{Date, Instant, Span, Weekday, When, Zone, merge};
+use crate::{CONTRACT_MAJOR, Result};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
-#[derive(Default)]
-struct Inner {
-    next: u64,
-    now: i64,
-    people: BTreeMap<PersonId, Person>,
-    calendars: BTreeMap<CalendarId, Calendar>,
-    events: BTreeMap<EventId, Event>,
-    hours: BTreeMap<PersonId, WorkingHours>,
-    types: BTreeMap<MeetingTypeId, MeetingType>,
-    bookings: BTreeMap<BookingId, Booking>,
-    journal: Vec<Envelope>,
-    links: BTreeMap<PersonId, Vec<SyncLink>>,
-    reminders: BTreeMap<ReminderId, Reminder>,
-    grants: Vec<Grant>,
-    resources: Vec<Resource>,
-    sent: Vec<Invitation>,
-    credentials: BTreeMap<PersonId, Vec<Credential>>,
-}
-
-/// The stand-in.
-#[derive(Default)]
-pub struct Memory {
-    inner: Mutex<Inner>,
-}
+const DAY: i64 = 86_400_000;
+const ADAPTER: Option<&str> = Some("standin");
 
 fn nf<T>(what: &str, id: impl std::fmt::Display) -> Result<T> {
-    Err(Error::NotFound(format!("{what} {id}")))
+    Err(Refusal::not_found(format!("{what} {id}")))
 }
 
 /// Seconds east of UTC for the zones the stand-in knows.
@@ -77,19 +71,17 @@ fn fixed_offset(zone: &Zone) -> Option<i32> {
     }
 }
 
-fn offset_or_unavailable(zone: &Zone) -> Result<i64> {
+fn offset_ms(zone: &Zone) -> Result<i64> {
     fixed_offset(zone)
-        .map(i64::from)
-        .ok_or_else(|| Error::Unavailable(format!("stand-in has no rules for zone {zone}")))
+        .map(|s| i64::from(s) * 1000)
+        .ok_or_else(|| Refusal::unavailable(format!("stand-in has no rules for zone {zone}")))
 }
 
 fn intersect(a: &[Span], b: &[Span]) -> Vec<Span> {
     let mut out = Vec::new();
     for x in a {
         for y in b {
-            let s = x.start().max(y.start());
-            let e = x.end().min(y.end());
-            if let Ok(span) = Span::new(s, e) {
+            if let Ok(span) = Span::new(x.start().max(y.start()), x.end().min(y.end())) {
                 out.push(span);
             }
         }
@@ -114,47 +106,125 @@ fn subtract(avail: &[Span], busy: &[Span]) -> Vec<Span> {
     out
 }
 
+fn same_party(p: &Party, whom: &Party) -> bool {
+    match (p, whom) {
+        (Party::Person(a), Party::Person(b)) => a == b,
+        (Party::Unresolved { address: a, .. }, Party::Unresolved { address: b, .. }) => a == b,
+        _ => false,
+    }
+}
+
+/// An iCalendar object for an iMIP mail (stand-in only; the real one comes
+/// from the calendar server).
+fn ics(method: Method, e: &CalendarEvent, to: &[crate::convention::address::Address]) -> String {
+    let basic = |i: Instant| {
+        let s = i.to_string();
+        format!("{}Z", s[..19].replace(['-', ':'], ""))
+    };
+    let span = e.when.span(0);
+    let method = serde_json::to_value(method).unwrap_or_default();
+    let mut out = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//call//standin//EN\r\nMETHOD:{}\r\nBEGIN:VEVENT\r\nUID:{}\r\nSEQUENCE:{}\r\nDTSTART:{}\r\nDTEND:{}\r\nSUMMARY:{}\r\n",
+        method.as_str().unwrap_or("request").to_uppercase(),
+        e.uid,
+        e.sequence,
+        basic(span.start()),
+        basic(span.end()),
+        e.title
+    );
+    if let Some(o) = &e.organizer {
+        out += &format!("ORGANIZER:{}\r\n", o.send_to.0.uri());
+    }
+    for a in to {
+        out += &format!("ATTENDEE:{}\r\n", a.uri());
+    }
+    out + "END:VEVENT\r\nEND:VCALENDAR\r\n"
+}
+
+struct Pending {
+    reminder: Reminder,
+    cause: Cause,
+    run: Option<RunId>,
+    fired: bool,
+}
+
+#[derive(Default)]
+struct Inner {
+    now: i64,
+    members: Vec<Member>,
+    calendars: BTreeMap<CalendarId, Calendar>,
+    events: BTreeMap<CalendarEventId, CalendarEvent>,
+    hours: BTreeMap<PersonId, WorkingHours>,
+    types: BTreeMap<MeetingTypeId, MeetingType>,
+    offers: BTreeMap<OfferId, Offer>,
+    bookings: BTreeMap<BookingId, Booking>,
+    reminders: BTreeMap<ReminderId, Pending>,
+    shares: Vec<Share>,
+    links: BTreeMap<PersonId, Vec<SyncLink>>,
+    sent: Vec<Invitation>,
+    credentials: BTreeMap<PersonId, Vec<Credential>>,
+    approvals: BTreeMap<ApprovalId, Approval>,
+    journal: Vec<Envelope>,
+    /// (operation, idempotency key) -> (input as JSON text, output)
+    keys: BTreeMap<(String, String), (String, Value)>,
+}
+
 impl Inner {
-    fn id<K>(&mut self, prefix: &str) -> Id<K> {
-        self.next += 1;
-        Id::parse(&format!("{prefix}{}", self.next)).expect("generated ids are valid")
+    fn now(&self) -> Instant {
+        Instant::from_unix_ms(self.now)
     }
 
-    fn emit(&mut self, change: Change) {
-        let id = self.id("c");
-        let at = Instant::from_unix(self.now);
-        self.journal.push(Envelope {
-            id,
-            version: 0,
-            at,
-            change,
-        });
+    fn emit(&mut self, cx: &Context, change: Change) -> Result<Envelope> {
+        let e = change.envelope(cx, self.now(), ADAPTER)?;
+        self.journal.push(e.clone());
+        Ok(e)
     }
 
-    fn owner_offset(&self, calendar: &CalendarId) -> i64 {
-        self.calendars
-            .get(calendar)
-            .and_then(|c| self.people.get(&c.owner))
-            .and_then(|p| fixed_offset(&p.zone))
-            .map_or(0, i64::from)
+    fn replay<T: DeserializeOwned>(
+        &self,
+        op: &str,
+        cx: &Context,
+        input: &impl Serialize,
+    ) -> Result<Option<T>> {
+        let input = serde_json::to_string(input).expect("plain data");
+        match self.keys.get(&(op.to_owned(), cx.key.as_str().to_owned())) {
+            Some((seen, out)) if *seen == input => serde_json::from_value(out.clone())
+                .map(Some)
+                .map_err(|e| Refusal::unavailable(format!("stored answer: {e}"))),
+            Some(_) => Err(Refusal::conflict(format!(
+                "idempotency key {} was used for other input",
+                cx.key.as_str()
+            ))),
+            None => Ok(None),
+        }
     }
 
-    fn event_span(&self, e: &Event) -> Span {
-        e.when.span(self.owner_offset(&e.calendar))
+    fn remember(&mut self, op: &str, cx: &Context, input: &impl Serialize, out: &impl Serialize) {
+        self.keys.insert(
+            (op.to_owned(), cx.key.as_str().to_owned()),
+            (
+                serde_json::to_string(input).expect("plain data"),
+                serde_json::to_value(out).expect("plain data"),
+            ),
+        );
+    }
+
+    fn event_span(&self, e: &CalendarEvent) -> Span {
+        e.when.span(offset_ms(e.when.zone()).unwrap_or(0))
     }
 
     fn busy(&self, person: &PersonId, window: Span, skip: Option<&BookingId>) -> Vec<Span> {
         let skip_event = skip
             .and_then(|b| self.bookings.get(b))
-            .and_then(|b| b.event.clone());
+            .and_then(|b| b.event);
         let mut spans: Vec<Span> = self
             .events
             .values()
             .filter(|e| {
                 self.calendars.get(&e.calendar).map(|c| &c.owner) == Some(person)
-                    && e.transparency == Transparency::Busy
+                    && e.free_busy_status == FreeBusyStatus::Busy
                     && e.status != EventStatus::Cancelled
-                    && Some(&e.id) != skip_event.as_ref()
+                    && Some(e.id) != skip_event
             })
             .map(|e| self.event_span(e))
             .collect();
@@ -171,25 +241,28 @@ impl Inner {
         let Some(h) = self.hours.get(person) else {
             return nf("working hours of", person);
         };
-        let off = offset_or_unavailable(&h.zone)?;
-        let first = (window.start().unix() + off).div_euclid(86_400) - 1;
-        let last = (window.end().unix() + off).div_euclid(86_400) + 1;
+        let off = offset_ms(&h.time_zone)?;
+        let first = (window.start().unix_ms() + off).div_euclid(DAY) - 1;
+        let last = (window.end().unix_ms() + off).div_euclid(DAY) + 1;
         let mut out = Vec::new();
         for day in first..=last {
             let date = Date::from_days_since_epoch(day);
-            let windows: Vec<_> = match h.overrides.iter().find(|o| o.date == date) {
+            let windows: Vec<DayWindow> = match h.overrides.iter().find(|o| o.date == date) {
                 Some(o) => o.windows.clone(),
                 None => h
                     .weekly
                     .iter()
-                    .filter(|w| w.day == date.weekday())
-                    .map(|w| (w.from, w.to))
+                    .filter(|w| w.day == Weekday::of(date))
+                    .map(|w| DayWindow {
+                        from: w.from,
+                        to: w.to,
+                    })
                     .collect(),
             };
-            for (from, to) in windows {
-                let base = day * 86_400 - off;
-                let s = Instant::from_unix(base + i64::from(from.minutes()) * 60);
-                let e = Instant::from_unix(base + i64::from(to.minutes()) * 60);
+            for w in windows {
+                let base = day * DAY - off;
+                let s = Instant::from_unix_ms(base + i64::from(w.from.minutes()) * 60_000);
+                let e = Instant::from_unix_ms(base + i64::from(w.to.minutes()) * 60_000);
                 if let Ok(span) = Span::new(s, e) {
                     out.push(span);
                 }
@@ -199,49 +272,63 @@ impl Inner {
     }
 
     fn free(&self, person: &PersonId, window: Span, skip: Option<&BookingId>) -> Result<Vec<Span>> {
-        let hours = self.hours_spans(person, window)?;
-        Ok(subtract(&hours, &self.busy(person, window, skip)))
+        Ok(subtract(
+            &self.hours_spans(person, window)?,
+            &self.busy(person, window, skip),
+        ))
+    }
+
+    fn is_free(&self, person: &PersonId, span: Span, skip: Option<&BookingId>) -> Result<bool> {
+        Ok(self
+            .free(person, span, skip)?
+            .iter()
+            .any(|f| f.contains(span)))
     }
 
     fn find_time(&self, people: &[PersonId], window: Span, minutes: u32) -> Result<Vec<Span>> {
         if minutes == 0 {
-            return Err(Error::Invalid("length must be at least one minute".into()));
+            return Err(Refusal::invalid("a length is at least one minute"));
         }
         let mut common = vec![window];
         for p in people {
             common = intersect(&common, &self.free(p, window, None)?);
         }
-        let len = i64::from(minutes) * 60;
+        let len = i64::from(minutes);
         let mut out = Vec::new();
         for span in common {
             let mut s = span.start();
-            while s.plus(len) <= span.end() {
-                out.push(Span::new(s, s.plus(len)).expect("positive length"));
-                s = s.plus(len);
+            while s.plus_minutes(len) <= span.end() {
+                out.push(Span::new(s, s.plus_minutes(len))?);
+                s = s.plus_minutes(len);
             }
         }
         Ok(out)
     }
 
-    fn create_event(&mut self, calendar: &CalendarId, new: NewEvent) -> Result<Event> {
+    fn create_event(
+        &mut self,
+        cx: &Context,
+        calendar: &CalendarId,
+        new: NewEvent,
+    ) -> Result<CalendarEvent> {
         if !self.calendars.contains_key(calendar) {
             return nf("calendar", calendar);
         }
-        let id: EventId = self.id("e");
+        let id = CalendarEventId::mint()?;
         let uid = new.uid.unwrap_or_else(|| format!("{id}@standin.invalid"));
         if uid.is_empty() {
-            return Err(Error::Invalid("empty uid".into()));
+            return Err(Refusal::invalid("empty uid"));
         }
         if self
             .events
             .values()
             .any(|e| &e.calendar == calendar && e.uid == uid)
         {
-            return Err(Error::Conflict(format!("uid {uid} exists in {calendar}")));
+            return Err(Refusal::conflict(format!("uid {uid} exists in {calendar}")));
         }
-        let event = Event {
-            id: id.clone(),
-            calendar: calendar.clone(),
+        let event = CalendarEvent {
+            id,
+            calendar: *calendar,
             uid,
             sequence: 0,
             title: new.title,
@@ -249,78 +336,90 @@ impl Inner {
             location: new.location,
             description: new.description,
             status: new.status,
-            transparency: new.transparency,
+            free_busy_status: new.free_busy_status,
             organizer: new.organizer,
             participants: new.participants,
-            recurrence: new.recurrence,
+            recurrence_rules: new.recurrence_rules,
         };
         self.events.insert(id, event.clone());
-        self.emit(Change::EventCreated {
-            event: event.clone(),
-        });
+        self.emit(cx, Change::EventCreated(event.clone()))?;
         Ok(event)
     }
 
-    fn update_event(&mut self, mut event: Event) -> Result<Event> {
+    fn update_event(&mut self, cx: &Context, mut event: CalendarEvent) -> Result<CalendarEvent> {
         let Some(old) = self.events.get(&event.id) else {
-            return nf("event", &event.id);
+            return nf("event", event.id);
         };
         if old.calendar != event.calendar || old.uid != event.uid {
-            return Err(Error::Invalid(
-                "calendar and uid of an event are fixed".into(),
-            ));
+            return Err(Refusal::invalid("calendar and uid of an event are fixed"));
         }
         if old.sequence != event.sequence {
-            return Err(Error::Conflict(format!(
+            return Err(Refusal::conflict(format!(
                 "event {} changed meanwhile (sequence {} is not {})",
                 event.id, event.sequence, old.sequence
             )));
         }
         event.sequence += 1;
-        self.events.insert(event.id.clone(), event.clone());
-        self.emit(Change::EventUpdated {
-            event: event.clone(),
-        });
+        self.events.insert(event.id, event.clone());
+        self.emit(cx, Change::EventUpdated(event.clone()))?;
         Ok(event)
     }
 
-    /// The moves of a booking that becomes confirmed: its place and event.
-    fn settle(&mut self, booking: &mut Booking) -> Result<()> {
-        let ty = self.types.get(&booking.meeting_type).cloned();
-        let Some(ty) = ty else {
-            return nf("meeting type", &booking.meeting_type);
+    fn member_address(&self, person: &PersonId) -> Option<crate::convention::address::Address> {
+        self.members
+            .iter()
+            .find(|m| &m.person == person)
+            .map(|m| m.address.clone())
+    }
+
+    /// The moves of a booking that becomes confirmed: its place, its event.
+    fn confirm(
+        &mut self,
+        cx: &Context,
+        mut b: Booking,
+        place: Option<PlaceGrant>,
+    ) -> Result<Booking> {
+        let Some(ty) = self.types.get(&b.meeting_type).cloned() else {
+            return nf("meeting type", b.meeting_type);
         };
-        if booking.place == Place::Generated {
-            booking.place = Place::Link(format!("https://standin.invalid/place/{}", booking.id));
+        if let Some(p) = place {
+            b.place = Place::Session {
+                session: p.session,
+                link: p.link,
+            };
         }
-        let location = match &booking.place {
-            Place::Address(s) | Place::Link(s) => Some(s.clone()),
+        if b.place == Place::Generated {
+            return Err(Refusal::unavailable("no place provider answered"));
+        }
+        let span = b.span();
+        let mut new = NewEvent::simple(
+            &ty.title,
+            When::timed(span.start(), span.end(), b.booked_in_zone.clone())?,
+        );
+        new.location = match &b.place {
+            Place::Address(s) | Place::Link(s) | Place::Session { link: s, .. } => Some(s.clone()),
             Place::Unset | Place::Generated => None,
         };
-        let organizer = self.people.get(&booking.host).map(|p| p.address.clone());
-        let span = booking.span();
-        let mut new = NewEvent::simple(
-            &format!("{} with {}", ty.title, booking.guest.name),
-            When::timed(
-                booking.start.clone(),
-                ZonedTime {
-                    at: span.end(),
-                    zone: booking.start.zone.clone(),
-                },
-            )?,
-        );
-        new.location = location;
-        new.organizer = organizer;
-        new.participants = vec![Participant {
-            address: booking.guest.address.clone(),
-            name: Some(booking.guest.name.clone()),
-            kind: UserKind::Individual,
-            status: PartStat::Accepted,
-        }];
-        let event = self.create_event(&ty.calendar, new)?;
-        booking.event = Some(event.id);
-        booking.status = BookingStatus::Confirmed;
-        Ok(())
+        new.organizer = self.member_address(&b.host).map(|a| Participant {
+            party: Party::Person(b.host),
+            send_to: SendTo(a),
+            kind: Some(ParticipantKind::Individual),
+            participation_status: ParticipationStatus::Accepted,
+        });
+        if let Some(Party::Unresolved { address, .. }) = &b.guest {
+            new.participants.push(Participant {
+                party: b.guest.clone().expect("guest present"),
+                send_to: SendTo(address.clone()),
+                kind: Some(ParticipantKind::Individual),
+                participation_status: ParticipationStatus::Accepted,
+            });
+        }
+        let event = self.create_event(cx, &ty.calendar, new)?;
+        b.event = Some(event.id);
+        b.status = BookingStatus::Confirmed;
+        self.bookings.insert(b.id, b.clone());
+        self.emit(cx, Change::BookingConfirmed(BookingState::of(&b)))?;
+        Ok(b)
     }
 
     fn booking_in(&self, id: &BookingId, allowed: &[BookingStatus]) -> Result<Booking> {
@@ -330,8 +429,69 @@ impl Inner {
         if allowed.contains(&b.status) {
             Ok(b.clone())
         } else {
-            Err(Error::Conflict(format!("booking {id} is {:?}", b.status)))
+            Err(Refusal::conflict(format!("booking {id} is {:?}", b.status)))
         }
+    }
+}
+
+/// The default place provider: a link per booking, nothing emitted.
+#[derive(Default)]
+pub struct StandinPlaces;
+
+impl PlaceProvider for StandinPlaces {
+    async fn open_session(&self, cx: &Context, request: PlaceRequest) -> Result<PlaceGrant> {
+        let _ = cx;
+        let session = AnyId::mint()?;
+        Ok(PlaceGrant {
+            session,
+            link: format!("https://standin.invalid/session/{}", request.booking),
+        })
+    }
+}
+
+/// The default mail sender: remembers the mails, nothing emitted.
+#[derive(Default)]
+pub struct StandinMail {
+    sent: Mutex<BTreeMap<String, (Mail, External)>>,
+}
+
+impl StandinMail {
+    pub fn sent(&self) -> Vec<Mail> {
+        let s = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        s.values().map(|(m, _)| m.clone()).collect()
+    }
+}
+
+impl MailSend for StandinMail {
+    async fn send_mail(&self, cx: &Context, mail: Mail) -> Result<External> {
+        let mut s = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((m, id)) = s.get(cx.key.as_str()) {
+            return if *m == mail {
+                Ok(id.clone())
+            } else {
+                Err(Refusal::conflict("idempotency key used for another mail"))
+            };
+        }
+        let id = External::new(
+            "rfc5322",
+            "message-id",
+            &format!("<{}@standin.invalid>", AnyId::mint()?),
+        )?;
+        s.insert(cx.key.as_str().to_owned(), (mail, id.clone()));
+        Ok(id)
+    }
+}
+
+/// The stand-in.
+pub struct Memory<P = StandinPlaces, M = StandinMail> {
+    inner: Mutex<Inner>,
+    places: P,
+    mail: M,
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        Memory::with(StandinPlaces, StandinMail::default())
     }
 }
 
@@ -339,84 +499,178 @@ impl Memory {
     pub fn new() -> Self {
         Self::default()
     }
+}
+
+impl<P: PlaceProvider, M: MailSend> Memory<P, M> {
+    /// A stand-in that calls these implementations of other families.
+    pub fn with(places: P, mail: M) -> Self {
+        Memory {
+            inner: Mutex::new(Inner::default()),
+            places,
+            mail,
+        }
+    }
+
+    pub fn places(&self) -> &P {
+        &self.places
+    }
+
+    pub fn mail(&self) -> &M {
+        &self.mail
+    }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Sets the stand-in's clock (the time stamped on change envelopes).
-    pub fn set_now(&self, now: Instant) {
-        self.lock().now = now.unix();
-    }
-
-    /// Adds a person (in a real system, slot `u` derives people from the
-    /// directory).
-    pub fn add_person(&self, name: &str, address: Address, zone: Zone) -> Person {
+    /// Sets the stand-in's clock; reminders due up to it fire, in order,
+    /// each once.
+    pub fn advance_to(&self, now: Instant) -> Result<Vec<Envelope>> {
         let mut i = self.lock();
-        let person = Person {
-            id: i.id("p"),
-            name: name.to_owned(),
-            address,
-            zone,
-        };
-        i.people.insert(person.id.clone(), person.clone());
-        person
-    }
-
-    /// Adds a meeting type (in a real system, slot `p` applies them from a
-    /// declaration).
-    pub fn add_meeting_type(
-        &self,
-        owner: &PersonId,
-        title: &str,
-        lengths: Lengths,
-        place: Place,
-        needs_approval: bool,
-        calendar: &CalendarId,
-    ) -> Result<MeetingType> {
-        let mut i = self.lock();
-        if !i.people.contains_key(owner) {
-            return nf("person", owner);
+        i.now = now.unix_ms();
+        let mut due: Vec<(Instant, ReminderId)> = Vec::new();
+        for (id, p) in &i.reminders {
+            if p.fired {
+                continue;
+            }
+            let at = match p.reminder.trigger {
+                Trigger::At(t) => t,
+                Trigger::BeforeStart(m) => match i.events.get(&p.reminder.event) {
+                    Some(e) => i.event_span(e).start().plus_minutes(-i64::from(m)),
+                    None => continue,
+                },
+            };
+            if at <= now {
+                due.push((at, *id));
+            }
         }
-        if i.calendars.get(calendar).map(|c| &c.owner) != Some(owner) {
-            return Err(Error::Invalid(
-                "a meeting type writes into its owner's calendar".into(),
+        due.sort();
+        let mut out = Vec::new();
+        for (at, id) in due {
+            let p = i.reminders.get_mut(&id).expect("listed");
+            p.fired = true;
+            let (cause, run, event) = (p.cause.clone(), p.run, p.reminder.event);
+            let e = Change::ReminderDue {
+                reminder: id,
+                event,
+                at,
+            }
+            .envelope_with(Actor::rule("cal.n.remind"), cause, run, now, ADAPTER)?;
+            i.journal.push(e.clone());
+            out.push(e);
+        }
+        Ok(out)
+    }
+
+    /// Adds one of our members (slot `u` reads the directory in a real
+    /// system).
+    pub fn add_member(&self, member: Member) {
+        self.lock().members.push(member);
+    }
+
+    /// Adds a meeting type (slot `p` applies them from a declaration in a
+    /// real system).
+    pub fn add_meeting_type(&self, ty: MeetingType) -> Result<MeetingType> {
+        let mut i = self.lock();
+        if i.calendars.get(&ty.calendar).map(|c| &c.owner) != Some(&ty.owner) {
+            return Err(Refusal::invalid(
+                "a meeting type writes into its owner's calendar",
             ));
         }
-        let ty = MeetingType {
-            id: i.id("t"),
-            owner: owner.clone(),
-            title: title.to_owned(),
-            lengths,
-            place,
-            needs_approval,
-            calendar: calendar.clone(),
-        };
-        i.types.insert(ty.id.clone(), ty.clone());
+        i.types.insert(ty.id, ty.clone());
         Ok(ty)
     }
 
     /// Records a credential state (slot `k` reads it).
     pub fn set_credentials(&self, owner: &PersonId, credentials: Vec<Credential>) {
-        self.lock().credentials.insert(owner.clone(), credentials);
+        self.lock().credentials.insert(*owner, credentials);
     }
 
-    /// Every change emitted so far, in order.
-    pub fn changes(&self) -> Vec<Change> {
-        self.lock()
-            .journal
-            .iter()
-            .map(|e| e.change.clone())
-            .collect()
+    /// Every envelope emitted so far, in order.
+    pub fn envelopes(&self) -> Vec<Envelope> {
+        self.lock().journal.clone()
+    }
+
+    fn manifest_now(&self) -> Manifest {
+        let span = json!({"type": "object", "required": ["start", "end"],
+            "properties": {"start": {"type": "string", "format": "date-time"},
+                           "end": {"type": "string", "format": "date-time"}}});
+        Manifest {
+            family: "cal".into(),
+            contract: CONTRACT_MAJOR,
+            operations: vec![
+                OperationSpec {
+                    name: "cal.f.find_time".into(),
+                    summary: "Common free times of members in a window.".into(),
+                    effect: Effect::Read,
+                    destructive: false,
+                    input: json!({"type": "object", "required": ["people", "window", "lengthMinutes"],
+                        "properties": {"people": {"type": "array", "items": {"type": "string", "format": "uuid"}},
+                                       "window": span, "lengthMinutes": {"type": "integer", "minimum": 1}}}),
+                    output: json!({"type": "object", "properties": {"times": {"type": "array", "items": span}}}),
+                },
+                OperationSpec {
+                    name: "cal.b.offer".into(),
+                    summary: "A personal booking link for a party.".into(),
+                    effect: Effect::Act,
+                    destructive: false,
+                    input: json!({"type": "object", "required": ["meetingType", "party", "expires"],
+                        "properties": {"meetingType": {"type": "string", "format": "uuid"},
+                                       "party": {"type": "object"},
+                                       "expires": {"type": "string", "format": "date-time"}}}),
+                    output: json!({"type": "object"}),
+                },
+                OperationSpec {
+                    name: "cal.b.cancel".into(),
+                    summary: "Cancels a booking; the guest is told.".into(),
+                    effect: Effect::SendOutside,
+                    destructive: true,
+                    input: json!({"type": "object", "required": ["booking"],
+                        "properties": {"booking": {"type": "string", "format": "uuid"}}}),
+                    output: json!({"type": "object"}),
+                },
+            ],
+        }
+    }
+
+    async fn run_operation(&self, cx: &Context, op: &str, input: &Value) -> Result<Value> {
+        let field = |k: &str| {
+            input
+                .get(k)
+                .cloned()
+                .ok_or_else(|| Refusal::invalid(format!("input lacks {k}")))
+        };
+        let bad = |e: serde_json::Error| Refusal::invalid(format!("input: {e}"));
+        match op {
+            "cal.f.find_time" => {
+                let people: Vec<PersonId> =
+                    serde_json::from_value(field("people")?).map_err(bad)?;
+                let window: Span = serde_json::from_value(field("window")?).map_err(bad)?;
+                let len: u32 = serde_json::from_value(field("lengthMinutes")?).map_err(bad)?;
+                let times = self.find_time(&people, window, len).await?;
+                Ok(json!({ "times": times }))
+            }
+            "cal.b.offer" => {
+                let ty: MeetingTypeId =
+                    serde_json::from_value(field("meetingType")?).map_err(bad)?;
+                let party: Party = serde_json::from_value(field("party")?).map_err(bad)?;
+                let expires: Instant = serde_json::from_value(field("expires")?).map_err(bad)?;
+                let o = self.offer(cx, &ty, party, expires).await?;
+                Ok(serde_json::to_value(o).expect("plain data"))
+            }
+            "cal.b.cancel" => {
+                let id: BookingId = serde_json::from_value(field("booking")?).map_err(bad)?;
+                let b = self.cancel(cx, &id).await?;
+                Ok(serde_json::to_value(b).expect("plain data"))
+            }
+            _ => nf("operation", op),
+        }
     }
 }
 
-impl CalendarStore for Memory {
-    fn calendars(&self, owner: &PersonId) -> Result<Vec<Calendar>> {
+impl<P: PlaceProvider, M: MailSend> CalendarStore for Memory<P, M> {
+    async fn calendars(&self, owner: &PersonId) -> Result<Vec<Calendar>> {
         let i = self.lock();
-        if !i.people.contains_key(owner) {
-            return nf("person", owner);
-        }
         Ok(i.calendars
             .values()
             .filter(|c| &c.owner == owner)
@@ -424,31 +678,38 @@ impl CalendarStore for Memory {
             .collect())
     }
 
-    fn create_calendar(&self, owner: &PersonId, name: &str) -> Result<Calendar> {
+    async fn create_calendar(
+        &self,
+        cx: &Context,
+        owner: &PersonId,
+        name: &str,
+    ) -> Result<Calendar> {
         let mut i = self.lock();
-        if !i.people.contains_key(owner) {
-            return nf("person", owner);
+        let input = (owner, name);
+        if let Some(c) = i.replay("cal.l.create_calendar", cx, &input)? {
+            return Ok(c);
         }
         if name.trim().is_empty() {
-            return Err(Error::Invalid("a calendar needs a name".into()));
+            return Err(Refusal::invalid("a calendar needs a name"));
         }
         let cal = Calendar {
-            id: i.id("k"),
-            owner: owner.clone(),
+            id: CalendarId::mint()?,
+            owner: *owner,
             name: name.to_owned(),
         };
-        i.calendars.insert(cal.id.clone(), cal.clone());
+        i.calendars.insert(cal.id, cal.clone());
+        i.remember("cal.l.create_calendar", cx, &input, &cal);
         Ok(cal)
     }
 
-    fn event(&self, id: &EventId) -> Result<Event> {
+    async fn event(&self, id: &CalendarEventId) -> Result<CalendarEvent> {
         match self.lock().events.get(id) {
             Some(e) => Ok(e.clone()),
             None => nf("event", id),
         }
     }
 
-    fn events(&self, calendar: &CalendarId, window: Span) -> Result<Vec<Event>> {
+    async fn events(&self, calendar: &CalendarId, window: Span) -> Result<Vec<CalendarEvent>> {
         let i = self.lock();
         if !i.calendars.contains_key(calendar) {
             return nf("calendar", calendar);
@@ -460,76 +721,154 @@ impl CalendarStore for Memory {
             .collect())
     }
 
-    fn create_event(&self, calendar: &CalendarId, new: NewEvent) -> Result<Event> {
-        self.lock().create_event(calendar, new)
-    }
-
-    fn update_event(&self, event: Event) -> Result<Event> {
-        self.lock().update_event(event)
-    }
-
-    fn delete_event(&self, id: &EventId) -> Result<()> {
+    async fn create_event(
+        &self,
+        cx: &Context,
+        calendar: &CalendarId,
+        new: NewEvent,
+    ) -> Result<CalendarEvent> {
         let mut i = self.lock();
+        let input = (calendar, &new);
+        if let Some(e) = i.replay("cal.l.create_event", cx, &input)? {
+            return Ok(e);
+        }
+        let e = i.create_event(cx, calendar, new.clone())?;
+        i.remember("cal.l.create_event", cx, &(calendar, &new), &e);
+        Ok(e)
+    }
+
+    async fn update_event(&self, cx: &Context, event: CalendarEvent) -> Result<CalendarEvent> {
+        let mut i = self.lock();
+        if let Some(e) = i.replay("cal.l.update_event", cx, &event)? {
+            return Ok(e);
+        }
+        let e = i.update_event(cx, event.clone())?;
+        i.remember("cal.l.update_event", cx, &event, &e);
+        Ok(e)
+    }
+
+    async fn delete_event(&self, cx: &Context, id: &CalendarEventId) -> Result<()> {
+        let mut i = self.lock();
+        if let Some(()) = i.replay("cal.l.delete_event", cx, id)? {
+            return Ok(());
+        }
         let Some(e) = i.events.remove(id) else {
             return nf("event", id);
         };
-        i.emit(Change::EventDeleted {
-            event: e.id,
-            calendar: e.calendar,
-        });
+        i.emit(
+            cx,
+            Change::EventDeleted {
+                event: e.id,
+                calendar: e.calendar,
+            },
+        )?;
+        i.remember("cal.l.delete_event", cx, id, &());
         Ok(())
     }
 }
 
-impl Availability for Memory {
-    fn working_hours(&self, person: &PersonId) -> Result<WorkingHours> {
+impl<P: PlaceProvider, M: MailSend> PersonalData for Memory<P, M> {
+    async fn erase(&self, cx: &Context, whom: &Party) -> Result<Erasure> {
+        let mut i = self.lock();
+        if let Some(e) = i.replay("cal.l.erase", cx, whom)? {
+            return Ok(e);
+        }
+        let mut out = Erasure {
+            erasure: AnyId::mint()?,
+            bookings: vec![],
+            offers: vec![],
+            events: vec![],
+            reminders: vec![],
+        };
+        let hit = |p: &Option<Party>| p.as_ref().is_some_and(|p| same_party(p, whom));
+        for b in i.bookings.values_mut().filter(|b| hit(&b.guest)) {
+            b.guest = None;
+            out.bookings.push(b.id);
+        }
+        for o in i.offers.values_mut().filter(|o| hit(&o.party)) {
+            o.party = None;
+            out.offers.push(o.id);
+        }
+        for p in i.reminders.values_mut().filter(|p| hit(&p.reminder.to)) {
+            p.reminder.to = None;
+            out.reminders.push(p.reminder.id);
+        }
+        let addr = whom.address().cloned();
+        for e in i.events.values_mut() {
+            let before = e.participants.len();
+            e.participants
+                .retain(|p| !same_party(&p.party, whom) && Some(&p.send_to.0) != addr.as_ref());
+            if e.participants.len() != before {
+                out.events.push(e.id);
+            }
+        }
+        i.emit(
+            cx,
+            Change::PersonalErased {
+                erasure: out.erasure,
+                bookings: out.bookings.len() as u32,
+                offers: out.offers.len() as u32,
+                events: out.events.len() as u32,
+                reminders: out.reminders.len() as u32,
+            },
+        )?;
+        i.remember("cal.l.erase", cx, whom, &out);
+        Ok(out)
+    }
+}
+
+impl<P: PlaceProvider, M: MailSend> Availability for Memory<P, M> {
+    async fn working_hours(&self, person: &PersonId) -> Result<WorkingHours> {
         match self.lock().hours.get(person) {
             Some(h) => Ok(h.clone()),
             None => nf("working hours of", person),
         }
     }
 
-    fn set_working_hours(&self, hours: WorkingHours) -> Result<()> {
+    async fn set_working_hours(&self, cx: &Context, hours: WorkingHours) -> Result<()> {
         let mut i = self.lock();
-        if !i.people.contains_key(&hours.owner) {
-            return nf("person", &hours.owner);
+        if let Some(()) = i.replay("cal.f.set_working_hours", cx, &hours)? {
+            return Ok(());
         }
         let windows = hours.weekly.iter().map(|w| (w.from, w.to)).chain(
             hours
                 .overrides
                 .iter()
-                .flat_map(|o| o.windows.iter().copied()),
+                .flat_map(|o| o.windows.iter().map(|w| (w.from, w.to))),
         );
         for (from, to) in windows {
             if from >= to {
-                return Err(Error::Invalid(
-                    "a working window must end after it starts".into(),
+                return Err(Refusal::invalid(
+                    "a working window must end after it starts",
                 ));
             }
         }
-        i.hours.insert(hours.owner.clone(), hours);
+        i.remember("cal.f.set_working_hours", cx, &hours, &());
+        i.hours.insert(hours.owner, hours);
         Ok(())
     }
 
-    fn free_busy(&self, person: &PersonId, window: Span) -> Result<FreeBusy> {
+    async fn free_busy(&self, person: &PersonId, window: Span) -> Result<FreeBusy> {
         let i = self.lock();
-        if !i.people.contains_key(person) {
-            return nf("person", person);
-        }
         Ok(FreeBusy {
-            owner: person.clone(),
+            owner: *person,
             window,
             busy: i.busy(person, window, None),
         })
     }
 
-    fn find_time(&self, people: &[PersonId], window: Span, minutes: u32) -> Result<Vec<Span>> {
+    async fn find_time(
+        &self,
+        people: &[PersonId],
+        window: Span,
+        minutes: u32,
+    ) -> Result<Vec<Span>> {
         self.lock().find_time(people, window, minutes)
     }
 }
 
-impl Bookings for Memory {
-    fn meeting_types(&self, owner: &PersonId) -> Result<Vec<MeetingType>> {
+impl<P: PlaceProvider, M: MailSend> Bookings for Memory<P, M> {
+    async fn meeting_types(&self, owner: &PersonId) -> Result<Vec<MeetingType>> {
         Ok(self
             .lock()
             .types
@@ -539,149 +878,246 @@ impl Bookings for Memory {
             .collect())
     }
 
-    fn slots(&self, ty: &MeetingTypeId, window: Span, minutes: Option<u32>) -> Result<Vec<Span>> {
+    async fn slots(
+        &self,
+        ty: &MeetingTypeId,
+        window: Span,
+        minutes: Option<u32>,
+    ) -> Result<Vec<Span>> {
         let i = self.lock();
         let Some(t) = i.types.get(ty) else {
             return nf("meeting type", ty);
         };
         let m = minutes.unwrap_or(t.lengths.default_minutes());
         if !t.lengths.offers(m) {
-            return Err(Error::Invalid(format!("length {m} is not offered")));
+            return Err(Refusal::invalid(format!("length {m} is not offered")));
         }
         i.find_time(std::slice::from_ref(&t.owner), window, m)
     }
 
-    fn book(&self, req: BookingRequest) -> Result<Booking> {
+    async fn offer(
+        &self,
+        cx: &Context,
+        ty: &MeetingTypeId,
+        party: Party,
+        expires: Instant,
+    ) -> Result<Offer> {
         let mut i = self.lock();
-        let Some(t) = i.types.get(&req.meeting_type).cloned() else {
-            return nf("meeting type", &req.meeting_type);
+        let input = (ty, &party, expires);
+        if let Some(o) = i.replay("cal.b.offer", cx, &input)? {
+            return Ok(o);
+        }
+        if !i.types.contains_key(ty) {
+            return nf("meeting type", ty);
+        }
+        if expires <= i.now() {
+            return Err(Refusal::invalid("an offer expires in the future"));
+        }
+        let o = Offer {
+            id: OfferId::mint()?,
+            meeting_type: *ty,
+            party: Some(party.clone()),
+            expires,
+            used_by: None,
         };
-        let m = req.length_minutes.unwrap_or(t.lengths.default_minutes());
-        if !t.lengths.offers(m) {
-            return Err(Error::Invalid(format!("length {m} is not offered")));
-        }
-        let mut booking = Booking {
-            id: i.id("b"),
-            meeting_type: t.id.clone(),
-            host: t.owner.clone(),
-            guest: req.guest,
-            start: req.start,
-            length_minutes: m,
-            status: BookingStatus::Requested,
-            place: t.place.clone(),
-            event: None,
-        };
-        let span = booking.span();
-        if !i
-            .free(&t.owner, span, None)?
-            .iter()
-            .any(|f| f.contains(span))
-        {
-            return Err(Error::Conflict("that time is not free".into()));
-        }
-        if t.needs_approval {
-            i.bookings.insert(booking.id.clone(), booking.clone());
-            i.emit(Change::BookingRequested {
-                booking: booking.clone(),
-            });
-        } else {
-            i.settle(&mut booking)?;
-            i.bookings.insert(booking.id.clone(), booking.clone());
-            i.emit(Change::BookingConfirmed {
-                booking: booking.clone(),
-            });
-        }
-        Ok(booking)
+        i.offers.insert(o.id, o.clone());
+        i.emit(cx, Change::OfferCreated(o.clone()))?;
+        i.remember("cal.b.offer", cx, &(ty, &party, expires), &o);
+        Ok(o)
     }
 
-    fn booking(&self, id: &BookingId) -> Result<Booking> {
+    async fn book(&self, cx: &Context, req: BookingRequest) -> Result<Booking> {
+        let booking = {
+            let mut i = self.lock();
+            if let Some(b) = i.replay("cal.b.book", cx, &req)? {
+                return Ok(b);
+            }
+            let Some(t) = i.types.get(&req.meeting_type).cloned() else {
+                return nf("meeting type", req.meeting_type);
+            };
+            let m = req.length_minutes.unwrap_or(t.lengths.default_minutes());
+            if !t.lengths.offers(m) {
+                return Err(Refusal::invalid(format!("length {m} is not offered")));
+            }
+            if let Some(o) = &req.offer {
+                let now = i.now();
+                match i.offers.get(o) {
+                    None => return nf("offer", o),
+                    Some(o) if o.meeting_type != t.id => {
+                        return Err(Refusal::invalid("the offer is for another meeting type"));
+                    }
+                    Some(o) if o.used_by.is_some() || o.expires <= now => {
+                        return Err(Refusal::conflict("the offer is used or expired"));
+                    }
+                    Some(_) => {}
+                }
+            }
+            let b = Booking {
+                id: BookingId::mint()?,
+                meeting_type: t.id,
+                host: t.owner,
+                guest: Some(req.guest.clone()),
+                booked_in_zone: req.booked_in_zone.clone(),
+                start: req.start,
+                length_minutes: m,
+                status: BookingStatus::Requested,
+                place: t.place.clone(),
+                event: None,
+                offer: req.offer,
+                payment: None,
+            };
+            if !i.is_free(&t.owner, b.span(), None)? {
+                return Err(Refusal::conflict("that time is not free"));
+            }
+            if let Some(o) = &req.offer {
+                i.offers.get_mut(o).expect("checked").used_by = Some(b.id);
+            }
+            i.bookings.insert(b.id, b.clone());
+            if t.needs_approval || t.needs_payment {
+                i.emit(cx, Change::BookingRequested(BookingState::of(&b)))?;
+                i.remember("cal.b.book", cx, &req, &b);
+                return Ok(b);
+            }
+            b
+        };
+        let b = self.settle(cx, booking).await?;
+        self.lock().remember("cal.b.book", cx, &req, &b);
+        Ok(b)
+    }
+
+    async fn booking(&self, id: &BookingId) -> Result<Booking> {
         match self.lock().bookings.get(id) {
             Some(b) => Ok(b.clone()),
             None => nf("booking", id),
         }
     }
 
-    fn confirm(&self, id: &BookingId) -> Result<Booking> {
-        let mut i = self.lock();
-        let mut b = i.booking_in(id, &[BookingStatus::Requested])?;
-        i.settle(&mut b)?;
-        i.bookings.insert(b.id.clone(), b.clone());
-        i.emit(Change::BookingConfirmed { booking: b.clone() });
+    async fn confirm(&self, cx: &Context, id: &BookingId) -> Result<Booking> {
+        let b = {
+            let i = self.lock();
+            if let Some(b) = i.replay("cal.b.confirm", cx, id)? {
+                return Ok(b);
+            }
+            i.booking_in(id, &[BookingStatus::Requested])?
+        };
+        let b = self.settle(cx, b).await?;
+        self.lock().remember("cal.b.confirm", cx, id, &b);
         Ok(b)
     }
 
-    fn decline(&self, id: &BookingId) -> Result<Booking> {
+    async fn decline(&self, cx: &Context, id: &BookingId) -> Result<Booking> {
         let mut i = self.lock();
+        if let Some(b) = i.replay("cal.b.decline", cx, id)? {
+            return Ok(b);
+        }
         let mut b = i.booking_in(id, &[BookingStatus::Requested])?;
         b.status = BookingStatus::Declined;
-        i.bookings.insert(b.id.clone(), b.clone());
-        i.emit(Change::BookingDeclined { booking: b.clone() });
+        i.bookings.insert(b.id, b.clone());
+        i.emit(cx, Change::BookingDeclined(BookingState::of(&b)))?;
+        i.remember("cal.b.decline", cx, id, &b);
         Ok(b)
     }
 
-    fn cancel(&self, id: &BookingId, by: Party) -> Result<Booking> {
+    async fn cancel(&self, cx: &Context, id: &BookingId) -> Result<Booking> {
         let mut i = self.lock();
+        if let Some(b) = i.replay("cal.b.cancel", cx, id)? {
+            return Ok(b);
+        }
         let mut b = i.booking_in(id, &[BookingStatus::Requested, BookingStatus::Confirmed])?;
         b.status = BookingStatus::Cancelled;
-        if let Some(e) = b.event.as_ref().and_then(|e| i.events.get(e)).cloned() {
+        if let Some(e) = b.event.and_then(|e| i.events.get(&e)).cloned() {
             let mut e = e;
             e.status = EventStatus::Cancelled;
-            i.update_event(e)?;
+            i.update_event(cx, e)?;
         }
-        i.bookings.insert(b.id.clone(), b.clone());
-        i.emit(Change::BookingCancelled {
-            booking: b.clone(),
-            by,
-        });
+        i.bookings.insert(b.id, b.clone());
+        i.emit(cx, Change::BookingCancelled(BookingState::of(&b)))?;
+        i.remember("cal.b.cancel", cx, id, &b);
         Ok(b)
     }
 
-    fn reschedule(&self, id: &BookingId, start: ZonedTime) -> Result<Booking> {
+    async fn reschedule(&self, cx: &Context, id: &BookingId, start: Instant) -> Result<Booking> {
         let mut i = self.lock();
+        let input = (id, start);
+        if let Some(b) = i.replay("cal.b.reschedule", cx, &input)? {
+            return Ok(b);
+        }
         let mut b = i.booking_in(id, &[BookingStatus::Requested, BookingStatus::Confirmed])?;
         let previous = b.span();
         b.start = start;
         let span = b.span();
-        if !i
-            .free(&b.host, span, Some(id))?
-            .iter()
-            .any(|f| f.contains(span))
-        {
-            return Err(Error::Conflict("that time is not free".into()));
+        if !i.is_free(&b.host, span, Some(id))? {
+            return Err(Refusal::conflict("that time is not free"));
         }
-        if let Some(e) = b.event.as_ref().and_then(|e| i.events.get(e)).cloned() {
+        if let Some(e) = b.event.and_then(|e| i.events.get(&e)).cloned() {
             let mut e = e;
-            e.when = When::timed(
-                b.start.clone(),
-                ZonedTime {
-                    at: span.end(),
-                    zone: b.start.zone.clone(),
-                },
-            )?;
-            i.update_event(e)?;
+            e.when = When::timed(span.start(), span.end(), e.when.zone().clone())?;
+            i.update_event(cx, e)?;
         }
-        i.bookings.insert(b.id.clone(), b.clone());
-        i.emit(Change::BookingRescheduled {
-            booking: b.clone(),
-            previous,
-        });
+        i.bookings.insert(b.id, b.clone());
+        i.emit(
+            cx,
+            Change::BookingRescheduled {
+                state: BookingState::of(&b),
+                previous,
+            },
+        )?;
+        i.remember("cal.b.reschedule", cx, &input, &b);
         Ok(b)
     }
 }
 
-impl ChangeSink for Memory {
-    fn publish(&self, envelope: &Envelope) -> Result<()> {
-        self.append(envelope)
+impl<P: PlaceProvider, M: MailSend> Memory<P, M> {
+    /// Confirms a booking: asks the place provider when the place is
+    /// generated (outside the lock), then writes the event.
+    async fn settle(&self, cx: &Context, b: Booking) -> Result<Booking> {
+        let place = if b.place == Place::Generated {
+            let request = PlaceRequest {
+                booking: b.id,
+                window: b.span(),
+                host: b.host,
+                guest: b
+                    .guest
+                    .clone()
+                    .ok_or_else(|| Refusal::conflict("the guest was erased"))?,
+            };
+            Some(self.places.open_session(&cx.step("place"), request).await?)
+        } else {
+            None
+        };
+        let mut i = self.lock();
+        let current = i.booking_in(&b.id, &[BookingStatus::Requested])?;
+        i.confirm(cx, current, place)
+    }
+
+    /// Records the payment asked for a booking (the paid-booking reaction
+    /// calls this after the money family answered).
+    pub fn set_payment(&self, id: &BookingId, payment: AnyId) -> Result<()> {
+        let mut i = self.lock();
+        match i.bookings.get_mut(id) {
+            Some(b) => {
+                b.payment = Some(payment);
+                Ok(())
+            }
+            None => nf("booking", id),
+        }
     }
 }
 
-impl Journal for Memory {
-    fn append(&self, envelope: &Envelope) -> Result<()> {
+impl<P: PlaceProvider, M: MailSend> Outbox for Memory<P, M> {
+    async fn publish(&self, envelope: &Envelope) -> Result<()> {
+        self.append(envelope).await
+    }
+}
+
+impl<P: PlaceProvider, M: MailSend> Journal for Memory<P, M> {
+    async fn append(&self, envelope: &Envelope) -> Result<()> {
+        envelope.check()?;
         let mut i = self.lock();
         match i.journal.iter().find(|e| e.id == envelope.id) {
             Some(e) if e == envelope => Ok(()),
-            Some(_) => Err(Error::Conflict(format!(
-                "change {} exists with other content",
+            Some(_) => Err(Refusal::conflict(format!(
+                "envelope {} exists with other content",
                 envelope.id
             ))),
             None => {
@@ -691,54 +1127,56 @@ impl Journal for Memory {
         }
     }
 
-    fn read(&self, after: Option<&ChangeId>, limit: usize) -> Result<Vec<Envelope>> {
+    async fn read(&self, after: Option<&EnvelopeId>, limit: usize) -> Result<Vec<Envelope>> {
         let i = self.lock();
         let start = match after {
             None => 0,
             Some(id) => match i.journal.iter().position(|e| &e.id == id) {
                 Some(p) => p + 1,
-                None => return nf("change", id),
+                None => return nf("envelope", id),
             },
         };
         Ok(i.journal.iter().skip(start).take(limit).cloned().collect())
     }
 }
 
-impl Gateway for Memory {
-    fn links(&self, owner: &PersonId) -> Result<Vec<SyncLink>> {
+impl<P: PlaceProvider, M: MailSend> Gateway for Memory<P, M> {
+    async fn links(&self, owner: &PersonId) -> Result<Vec<SyncLink>> {
         Ok(self.lock().links.get(owner).cloned().unwrap_or_default())
     }
 
-    fn set_links(&self, owner: &PersonId, links: Vec<SyncLink>) -> Result<()> {
+    async fn set_links(&self, cx: &Context, owner: &PersonId, links: Vec<SyncLink>) -> Result<()> {
         let mut i = self.lock();
-        if !i.people.contains_key(owner) {
-            return nf("person", owner);
+        let input = (owner, &links);
+        if let Some(()) = i.replay("cal.g.set_links", cx, &input)? {
+            return Ok(());
         }
         let sources: HashSet<&CalendarRef> = links.iter().map(|l| &l.from).collect();
         for l in &links {
             if l.from == l.to {
-                return Err(Error::Invalid(
-                    "a link may not copy a calendar into itself".into(),
+                return Err(Refusal::invalid(
+                    "a link may not copy a calendar into itself",
                 ));
             }
             if sources.contains(&l.to) {
-                return Err(Error::Invalid(
-                    "a destination may not also be a source (copy of a copy)".into(),
+                return Err(Refusal::invalid(
+                    "a destination may not also be a source (copy of a copy)",
                 ));
             }
             if let CalendarRef::Ours(c) = &l.from
                 && i.calendars.get(c).map(|c| &c.owner) != Some(owner)
             {
-                return Err(Error::Invalid(format!("calendar {c} is not the owner's")));
+                return Err(Refusal::invalid(format!("calendar {c} is not the owner's")));
             }
         }
-        i.links.insert(owner.clone(), links);
+        i.remember("cal.g.set_links", cx, &(owner, &links), &());
+        i.links.insert(*owner, links);
         Ok(())
     }
 }
 
-impl Keys for Memory {
-    fn credentials(&self, owner: &PersonId) -> Result<Vec<Credential>> {
+impl<P: PlaceProvider, M: MailSend> Keys for Memory<P, M> {
+    async fn credentials(&self, owner: &PersonId) -> Result<Vec<Credential>> {
         Ok(self
             .lock()
             .credentials
@@ -748,43 +1186,44 @@ impl Keys for Memory {
     }
 }
 
-impl Notify for Memory {
-    fn add_reminder(&self, reminder: Reminder) -> Result<()> {
+impl<P: PlaceProvider, M: MailSend> Reminders for Memory<P, M> {
+    async fn add_reminder(&self, cx: &Context, new: NewReminder) -> Result<Reminder> {
         let mut i = self.lock();
-        if !i.events.contains_key(&reminder.event) {
-            return nf("event", &reminder.event);
+        if let Some(r) = i.replay("cal.n.add_reminder", cx, &new)? {
+            return Ok(r);
         }
-        i.reminders.insert(reminder.id.clone(), reminder);
+        if !i.events.contains_key(&new.event) {
+            return nf("event", new.event);
+        }
+        let r = Reminder {
+            id: ReminderId::mint()?,
+            event: new.event,
+            trigger: new.trigger,
+            to: Some(new.to.clone()),
+        };
+        i.reminders.insert(
+            r.id,
+            Pending {
+                reminder: r.clone(),
+                cause: cx.cause.clone(),
+                run: cx.run,
+                fired: false,
+            },
+        );
+        i.remember("cal.n.add_reminder", cx, &new, &r);
+        Ok(r)
+    }
+
+    async fn remove_reminder(&self, cx: &Context, id: &ReminderId) -> Result<()> {
+        let mut i = self.lock();
+        if let Some(()) = i.replay("cal.n.remove_reminder", cx, id)? {
+            return Ok(());
+        }
+        if i.reminders.remove(id).is_none() {
+            return nf("reminder", id);
+        }
+        i.remember("cal.n.remove_reminder", cx, id, &());
         Ok(())
-    }
-
-    fn remove_reminder(&self, id: &ReminderId) -> Result<()> {
-        match self.lock().reminders.remove(id) {
-            Some(_) => Ok(()),
-            None => nf("reminder", id),
-        }
-    }
-
-    fn due(&self, window: Span) -> Result<Vec<Due>> {
-        let i = self.lock();
-        let mut out = Vec::new();
-        for r in i.reminders.values() {
-            let at = match r.trigger {
-                Trigger::At(t) => t,
-                Trigger::BeforeStart(s) => match i.events.get(&r.event) {
-                    Some(e) => i.event_span(e).start().plus(-i64::from(s)),
-                    None => continue,
-                },
-            };
-            if window.start() <= at && at < window.end() {
-                out.push(Due {
-                    reminder: r.clone(),
-                    at,
-                });
-            }
-        }
-        out.sort_by_key(|d| d.at);
-        Ok(out)
     }
 }
 
@@ -796,12 +1235,13 @@ pub struct DeclaredCalendars {
     pub names: Vec<String>,
 }
 
-impl Plan for Memory {
+impl<P: PlaceProvider, M: MailSend> Plan for Memory<P, M> {
     type Declaration = DeclaredCalendars;
 
-    fn drift(&self, d: &DeclaredCalendars) -> Result<Vec<Drift>> {
+    async fn drift(&self, d: &DeclaredCalendars) -> Result<Vec<Drift>> {
         let have: Vec<String> = self
-            .calendars(&d.owner)?
+            .calendars(&d.owner)
+            .await?
             .into_iter()
             .map(|c| c.name)
             .collect();
@@ -816,133 +1256,167 @@ impl Plan for Memory {
             .collect())
     }
 
-    fn apply(&self, d: &DeclaredCalendars) -> Result<Vec<Drift>> {
-        let drift = self.drift(d)?;
+    async fn apply(&self, cx: &Context, d: &DeclaredCalendars) -> Result<Vec<Drift>> {
+        let drift = self.drift(d).await?;
         for item in &drift {
             if let Some(name) = &item.declared {
-                self.create_calendar(&d.owner, name)?;
+                self.create_calendar(&cx.step(name), &d.owner, name).await?;
             }
         }
         Ok(drift)
     }
 }
 
-impl Resources for Memory {
-    fn resources(&self) -> Result<Vec<Resource>> {
-        Ok(self.lock().resources.clone())
-    }
-
-    fn add_resource(&self, name: &str, kind: ResourceKind, address: Address) -> Result<Resource> {
-        let mut i = self.lock();
-        if i.resources.iter().any(|r| r.address == address) {
-            return Err(Error::Conflict(format!(
-                "address {} is taken",
-                address.as_str()
-            )));
-        }
-        let r = Resource {
-            id: i.id("r"),
-            name: name.to_owned(),
-            kind,
-            address,
-        };
-        i.resources.push(r.clone());
-        Ok(r)
-    }
-}
-
-impl Sharing for Memory {
-    fn grants(&self, calendar: &CalendarId) -> Result<Vec<Grant>> {
+impl<P: PlaceProvider, M: MailSend> Sharing for Memory<P, M> {
+    async fn shares(&self, calendar: &CalendarId) -> Result<Vec<Share>> {
         let i = self.lock();
         if !i.calendars.contains_key(calendar) {
             return nf("calendar", calendar);
         }
-        Ok(i.grants
+        Ok(i.shares
             .iter()
             .filter(|g| &g.calendar == calendar)
             .cloned()
             .collect())
     }
 
-    fn grant(&self, grant: Grant) -> Result<()> {
+    async fn share(&self, cx: &Context, share: Share) -> Result<()> {
         let mut i = self.lock();
-        let Some(cal) = i.calendars.get(&grant.calendar) else {
-            return nf("calendar", &grant.calendar);
+        if let Some(()) = i.replay("cal.s.share", cx, &share)? {
+            return Ok(());
+        }
+        let Some(cal) = i.calendars.get(&share.calendar) else {
+            return nf("calendar", share.calendar);
         };
-        if cal.owner == grant.person {
-            return Err(Error::Invalid("the owner needs no grant".into()));
+        if cal.owner == share.person {
+            return Err(Refusal::invalid("the owner needs no share"));
         }
-        if !i.people.contains_key(&grant.person) {
-            return nf("person", &grant.person);
-        }
-        i.grants
-            .retain(|g| !(g.calendar == grant.calendar && g.person == grant.person));
-        i.grants.push(grant.clone());
-        i.emit(Change::SharingChanged {
-            calendar: grant.calendar,
-            person: grant.person,
-            access: Some(grant.access),
-        });
+        i.shares
+            .retain(|g| !(g.calendar == share.calendar && g.person == share.person));
+        i.shares.push(share.clone());
+        i.emit(
+            cx,
+            Change::ShareChanged {
+                calendar: share.calendar,
+                person: share.person,
+                access: Some(share.access),
+            },
+        )?;
+        i.remember("cal.s.share", cx, &share, &());
         Ok(())
     }
 
-    fn revoke(&self, calendar: &CalendarId, person: &PersonId) -> Result<()> {
+    async fn unshare(&self, cx: &Context, calendar: &CalendarId, person: &PersonId) -> Result<()> {
         let mut i = self.lock();
-        let before = i.grants.len();
-        i.grants
+        let input = (calendar, person);
+        if let Some(()) = i.replay("cal.s.unshare", cx, &input)? {
+            return Ok(());
+        }
+        let before = i.shares.len();
+        i.shares
             .retain(|g| !(&g.calendar == calendar && &g.person == person));
-        if i.grants.len() == before {
-            return nf("grant for", person);
+        if i.shares.len() == before {
+            return nf("share for", person);
         }
-        i.emit(Change::SharingChanged {
-            calendar: calendar.clone(),
-            person: person.clone(),
-            access: None,
-        });
+        i.emit(
+            cx,
+            Change::ShareChanged {
+                calendar: *calendar,
+                person: *person,
+                access: None,
+            },
+        )?;
+        i.remember("cal.s.unshare", cx, &(calendar, person), &());
         Ok(())
     }
 }
 
-impl Directory for Memory {
-    fn people(&self) -> Result<Vec<Person>> {
-        Ok(self.lock().people.values().cloned().collect())
-    }
-
-    fn person(&self, id: &PersonId) -> Result<Person> {
-        match self.lock().people.get(id) {
-            Some(p) => Ok(p.clone()),
-            None => nf("person", id),
-        }
+impl<P: PlaceProvider, M: MailSend> Members for Memory<P, M> {
+    async fn members(&self) -> Result<Vec<Member>> {
+        Ok(self.lock().members.clone())
     }
 }
 
-impl Exchange for Memory {
-    fn send(&self, inv: &Invitation) -> Result<()> {
+impl<P: PlaceProvider, M: MailSend> Exchange for Memory<P, M> {
+    async fn send(&self, cx: &Context, out: Outgoing) -> Result<Invitation> {
+        let (mut inv, mail) = {
+            let i = self.lock();
+            if let Some(inv) = i.replay("cal.x.send", cx, &out)? {
+                return Ok(inv);
+            }
+            let Some(e) = i.events.get(&out.event) else {
+                return nf("event", out.event);
+            };
+            let from = e
+                .organizer
+                .as_ref()
+                .map(|o| o.send_to.0.clone())
+                .ok_or_else(|| Refusal::invalid("the event has no organizer to send from"))?;
+            let mut to = Vec::new();
+            for p in &out.to {
+                let addr = match p {
+                    Party::Unresolved { address, .. } => Some(address.clone()),
+                    Party::Person(id) => e
+                        .participants
+                        .iter()
+                        .find(|x| x.party == *p)
+                        .map(|x| x.send_to.0.clone())
+                        .or_else(|| i.member_address(id)),
+                };
+                to.push(addr.ok_or_else(|| Refusal::invalid("a recipient has no address"))?);
+            }
+            if to.is_empty() {
+                return Err(Refusal::invalid("an invitation needs a recipient"));
+            }
+            if let Some(max) = i
+                .sent
+                .iter()
+                .filter(|s| s.uid == e.uid)
+                .map(|s| s.sequence)
+                .max()
+                && e.sequence < max
+            {
+                return Err(Refusal::conflict(format!(
+                    "sequence {} is older than {max}",
+                    e.sequence
+                )));
+            }
+            let inv = Invitation {
+                id: InvitationId::mint()?,
+                method: out.method,
+                uid: e.uid.clone(),
+                sequence: e.sequence,
+                from,
+                to: to.clone(),
+                reply: None,
+                carried_by: None,
+            };
+            let mail = Mail {
+                to: out.to.clone(),
+                subject: e.title.clone(),
+                text: "An invitation is attached.".into(),
+                calendar: Some(ics(out.method, e, &to)),
+            };
+            (inv, mail)
+        };
+        inv.carried_by = Some(self.mail.send_mail(&cx.step("mail"), mail).await?);
         let mut i = self.lock();
-        if inv.to.is_empty() {
-            return Err(Error::Invalid("an invitation needs a recipient".into()));
-        }
-        if let Some(max) = i
-            .sent
-            .iter()
-            .filter(|s| s.uid == inv.uid)
-            .map(|s| s.sequence)
-            .max()
-            && inv.sequence < max
-        {
-            return Err(Error::Conflict(format!(
-                "sequence {} is older than {max}",
-                inv.sequence
-            )));
-        }
         i.sent.push(inv.clone());
-        i.emit(Change::InvitationSent {
-            invitation: inv.clone(),
-        });
-        Ok(())
+        i.emit(
+            cx,
+            Change::InvitationSent {
+                invitation: inv.id,
+                method: inv.method,
+                uid: inv.uid.clone(),
+                sequence: inv.sequence,
+                carried_by: inv.carried_by.clone(),
+            },
+        )?;
+        i.remember("cal.x.send", cx, &out, &inv);
+        Ok(inv)
     }
 
-    fn history(&self, uid: &str) -> Result<Vec<Invitation>> {
+    async fn history(&self, uid: &str) -> Result<Vec<Invitation>> {
         Ok(self
             .lock()
             .sent
@@ -953,8 +1427,8 @@ impl Exchange for Memory {
     }
 }
 
-impl Zones for Memory {
-    fn offset(&self, zone: &Zone, _at: Instant) -> Result<i32> {
+impl<P: PlaceProvider, M: MailSend> Zones for Memory<P, M> {
+    async fn offset(&self, zone: &Zone, _at: Instant) -> Result<i32> {
         match fixed_offset(zone) {
             Some(o) => Ok(o),
             None => nf("zone", zone),
@@ -962,52 +1436,181 @@ impl Zones for Memory {
     }
 }
 
-impl Agent for Memory {
-    fn tools(&self) -> Result<Vec<ToolSpec>> {
-        Ok(vec![ToolSpec {
-            name: "contract_version".into(),
-            description: "The calendar contract version this implementation passes.".into(),
-            input_schema: r#"{"type":"object"}"#.into(),
-        }])
+impl<P: PlaceProvider, M: MailSend> Agent for Memory<P, M> {
+    async fn manifest(&self) -> Result<Manifest> {
+        Ok(self.manifest_now())
     }
 
-    fn call(&self, tool: &str, _input: &str) -> Result<String> {
-        match tool {
-            "contract_version" => Ok(format!(r#"{{"version":"{CONTRACT_VERSION}"}}"#)),
-            _ => nf("tool", tool),
+    async fn preview(
+        &self,
+        cx: &Context,
+        grant: &Grant,
+        op: &str,
+        input: &Value,
+    ) -> Result<Preview> {
+        let m = self.manifest_now();
+        let Some(spec) = m.operation(op) else {
+            return nf("operation", op);
+        };
+        let decision = grant.decide(&cx.actor, spec, self.lock().now());
+        let changes = match op {
+            "cal.b.cancel" => vec![format!(
+                "booking {} becomes cancelled; its event is cancelled; the guest is told",
+                input.get("booking").and_then(Value::as_str).unwrap_or("?")
+            )],
+            "cal.b.offer" => vec!["one offer is created".into()],
+            _ => vec![],
+        };
+        Ok(Preview {
+            operation: op.to_owned(),
+            effect: spec.effect,
+            summary: spec.summary.clone(),
+            changes,
+            decision: match decision {
+                Decision::Allowed => "allowed",
+                Decision::NeedsApproval => "needs_approval",
+                Decision::NotAllowed => "not_allowed",
+            }
+            .into(),
+        })
+    }
+
+    async fn call(&self, cx: &Context, grant: &Grant, op: &str, input: &Value) -> Result<Value> {
+        let m = self.manifest_now();
+        let Some(spec) = m.operation(op).cloned() else {
+            return nf("operation", op);
+        };
+        let now = self.lock().now();
+        match grant.decide(&cx.actor, &spec, now) {
+            Decision::Allowed => self.run_operation(cx, op, input).await,
+            Decision::NotAllowed => Err(Refusal::not_allowed(format!(
+                "the grant does not cover {op}"
+            ))),
+            Decision::NeedsApproval => {
+                let preview = self.preview(cx, grant, op, input).await?;
+                let mut i = self.lock();
+                let key_input = (op, input);
+                let approval: ApprovalId = match i.replay("cal.a.call", cx, &key_input)? {
+                    Some(a) => a,
+                    None => {
+                        let id = ApprovalId::mint()?;
+                        let env = i.emit(
+                            cx,
+                            Change::ApprovalRequested {
+                                approval: id,
+                                operation: op.to_owned(),
+                                for_person: grant.for_person,
+                            },
+                        )?;
+                        i.approvals.insert(
+                            id,
+                            Approval {
+                                id,
+                                operation: op.to_owned(),
+                                input: input.clone(),
+                                for_person: grant.for_person,
+                                asked_by: cx.actor.clone(),
+                                preview,
+                                requested_in: Some(env.id),
+                            },
+                        );
+                        i.remember("cal.a.call", cx, &key_input, &id);
+                        id
+                    }
+                };
+                Err(Refusal::needs_approval(
+                    approval,
+                    format!("{op} reaches outside; the person must approve it"),
+                ))
+            }
         }
+    }
+
+    async fn decide(&self, cx: &Context, approval: &ApprovalId, give: bool) -> Result<Value> {
+        let (a, decided) = {
+            let mut i = self.lock();
+            if let Some(v) = i.replay("cal.a.decide", cx, &(approval, give))? {
+                return Ok(v);
+            }
+            let Some(a) = i.approvals.get(approval).cloned() else {
+                return nf("approval", approval);
+            };
+            if cx.actor != Actor::Person(a.for_person) {
+                return Err(Refusal::not_allowed(
+                    "only the person the approval names decides it",
+                ));
+            }
+            i.approvals.remove(approval);
+            let env = i.emit(
+                cx,
+                Change::ApprovalDecided {
+                    approval: *approval,
+                    given: give,
+                },
+            )?;
+            (a, env)
+        };
+        let out = if give {
+            let run_cx = Context {
+                actor: a.asked_by.clone(),
+                cause: Cause::Event(decided.id),
+                run: cx.run,
+                key: cx.key.derive("run"),
+            };
+            self.run_operation(&run_cx, &a.operation, &a.input).await?
+        } else {
+            Value::Null
+        };
+        self.lock()
+            .remember("cal.a.decide", cx, &(approval, give), &out);
+        Ok(out)
     }
 }
 
-impl Check for Memory {
+impl<P: PlaceProvider, M: MailSend> Check for Memory<P, M> {
     fn name(&self) -> &str {
         "standin"
     }
 
-    fn run(&self) -> Outcome {
-        Outcome::Pass
+    async fn run(&self) -> Outcome {
+        match self.manifest_now().check() {
+            Ok(()) => Outcome::Pass,
+            Err(r) => Outcome::Fail(r.to_string()),
+        }
     }
 }
 
-impl crate::contract::Seed for Memory {
-    fn seed_person(&self, name: &str, address: &str) -> Person {
-        let address = Address::parse(address).expect("seed address");
-        self.add_person(name, address, Zone::utc())
+impl<P: PlaceProvider, M: MailSend> Seed for Memory<P, M> {
+    fn seed_member(&self, name: &str) -> PersonId {
+        let person = PersonId::mint().expect("mint");
+        self.add_member(Member {
+            person,
+            account: External::new("directory", "user", name).expect("external"),
+            address: crate::convention::address::Address::parse(&format!("{name}@example.org"))
+                .expect("address"),
+        });
+        person
     }
 
-    fn seed_meeting_type(
-        &self,
-        owner: &PersonId,
-        lengths: Lengths,
-        place: Place,
-        needs_approval: bool,
-        calendar: &CalendarId,
-    ) -> MeetingType {
-        self.add_meeting_type(owner, "Talk", lengths, place, needs_approval, calendar)
-            .expect("seed meeting type")
+    fn seed_meeting_type(&self, ty: crate::contract::TypeSeed) -> MeetingType {
+        self.add_meeting_type(MeetingType {
+            id: MeetingTypeId::mint().expect("mint"),
+            owner: ty.owner,
+            title: "Talk".into(),
+            lengths: ty.lengths,
+            place: ty.place,
+            needs_approval: ty.needs_approval,
+            needs_payment: ty.needs_payment,
+            calendar: ty.calendar,
+        })
+        .expect("seed meeting type")
     }
 
-    fn emitted(&self) -> Vec<Change> {
-        self.changes()
+    fn emitted(&self) -> Vec<Envelope> {
+        self.envelopes()
+    }
+
+    fn advance_to(&self, now: Instant) -> Vec<Envelope> {
+        Memory::advance_to(self, now).expect("advance")
     }
 }

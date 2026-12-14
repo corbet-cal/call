@@ -1,0 +1,70 @@
+{
+  "form": "instant",
+  "standard": "RFC 3339; written in UTC with milliseconds and Z; offsets read, never kept",
+  "valid": [
+    {
+      "text": "2027-01-04T09:00:00.000Z",
+      "unixMs": 1799053200000,
+      "normal": "2027-01-04T09:00:00.000Z"
+    },
+    {
+      "text": "2027-01-04T09:00:00Z",
+      "unixMs": 1799053200000,
+      "normal": "2027-01-04T09:00:00.000Z"
+    },
+    {
+      "text": "2027-01-04T09:00:00.5Z",
+      "unixMs": 1799053200500,
+      "normal": "2027-01-04T09:00:00.500Z"
+    },
+    {
+      "text": "2027-01-04T10:00:00+01:00",
+      "unixMs": 1799053200000,
+      "normal": "2027-01-04T09:00:00.000Z",
+      "note": "an offset locates the instant"
+    },
+    {
+      "text": "1970-01-01T00:00:00.000Z",
+      "unixMs": 0,
+      "normal": "1970-01-01T00:00:00.000Z"
+    }
+  ],
+  "invalid": [
+    {
+      "text": "2027-01-04T09:00:00.0001Z",
+      "why": "finer than milliseconds"
+    },
+    {
+      "text": "2027-01-04t09:00:00Z",
+      "why": "lowercase t"
+    },
+    {
+      "text": "2027-01-04T09:00:00z",
+      "why": "lowercase z"
+    },
+    {
+      "text": "2027-01-04T09:00:00",
+      "why": "no Z or offset: a local time is not an instant"
+    },
+    {
+      "text": "2027-02-29T09:00:00Z",
+      "why": "no such date"
+    },
+    {
+      "text": "2027-01-04T24:00:00Z",
+      "why": "hour 24"
+    },
+    {
+      "text": "2016-12-31T23:59:60Z",
+      "why": "leap second: RFC 3339 allows it, we refuse it (POSIX time has none)"
+    },
+    {
+      "text": "2027-01-04 09:00:00Z",
+      "why": "a blank instead of T"
+    },
+    {
+      "text": "1799053200000",
+      "why": "a number is not the text form"
+    }
+  ]
+}

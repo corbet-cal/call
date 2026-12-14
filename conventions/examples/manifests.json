@@ -1,0 +1,257 @@
+{
+  "form": "agent manifest",
+  "standard": "Model Context Protocol tools/list result; JSON Schema for input and output; MCP tool annotations",
+  "extensions": {
+    "_meta.effect": "ours: read | propose | act | send-outside | spend",
+    "_meta.family / _meta.contract": "ours, on the list"
+  },
+  "valid": [
+    {
+      "tools": [
+        {
+          "name": "cal.f.find_time",
+          "description": "Common free times.",
+          "inputSchema": {
+            "type": "object"
+          },
+          "outputSchema": {
+            "type": "object"
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+          },
+          "_meta": {
+            "effect": "read"
+          }
+        },
+        {
+          "name": "cal.b.cancel",
+          "description": "Cancels a booking; the guest is told.",
+          "inputSchema": {
+            "type": "object"
+          },
+          "outputSchema": {
+            "type": "object"
+          },
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": true,
+            "openWorldHint": true
+          },
+          "_meta": {
+            "effect": "send-outside"
+          }
+        }
+      ],
+      "_meta": {
+        "family": "cal",
+        "contract": 0
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "why": "read tool not marked read-only",
+      "manifest": {
+        "tools": [
+          {
+            "name": "cal.f.find_time",
+            "description": "Common free times.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": {
+              "type": "object"
+            },
+            "annotations": {
+              "readOnlyHint": false,
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false
+            },
+            "_meta": {
+              "effect": "read"
+            }
+          }
+        ],
+        "_meta": {
+          "family": "cal",
+          "contract": 0
+        }
+      }
+    },
+    {
+      "why": "send-outside not marked open-world",
+      "manifest": {
+        "tools": [
+          {
+            "name": "cal.b.cancel",
+            "description": "Cancels a booking; the guest is told.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": {
+              "type": "object"
+            },
+            "annotations": {
+              "readOnlyHint": false,
+              "destructiveHint": true,
+              "idempotentHint": true,
+              "openWorldHint": false
+            },
+            "_meta": {
+              "effect": "send-outside"
+            }
+          }
+        ],
+        "_meta": {
+          "family": "cal",
+          "contract": 0
+        }
+      }
+    },
+    {
+      "why": "same name twice",
+      "manifest": {
+        "tools": [
+          {
+            "name": "cal.f.find_time",
+            "description": "Common free times.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": {
+              "type": "object"
+            },
+            "annotations": {
+              "readOnlyHint": true,
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false
+            },
+            "_meta": {
+              "effect": "read"
+            }
+          },
+          {
+            "name": "cal.f.find_time",
+            "description": "Common free times.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": {
+              "type": "object"
+            },
+            "annotations": {
+              "readOnlyHint": true,
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false
+            },
+            "_meta": {
+              "effect": "read"
+            }
+          }
+        ],
+        "_meta": {
+          "family": "cal",
+          "contract": 0
+        }
+      }
+    },
+    {
+      "why": "name not <family>.<slot>.<verb>",
+      "manifest": {
+        "tools": [
+          {
+            "name": "find_time",
+            "description": "Common free times.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": {
+              "type": "object"
+            },
+            "annotations": {
+              "readOnlyHint": true,
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false
+            },
+            "_meta": {
+              "effect": "read"
+            }
+          }
+        ],
+        "_meta": {
+          "family": "cal",
+          "contract": 0
+        }
+      }
+    },
+    {
+      "why": "operation of another family",
+      "manifest": {
+        "tools": [
+          {
+            "name": "cml.t.send",
+            "description": "Common free times.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": {
+              "type": "object"
+            },
+            "annotations": {
+              "readOnlyHint": true,
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false
+            },
+            "_meta": {
+              "effect": "read"
+            }
+          }
+        ],
+        "_meta": {
+          "family": "cal",
+          "contract": 0
+        }
+      }
+    },
+    {
+      "why": "unknown effect class",
+      "manifest": {
+        "tools": [
+          {
+            "name": "cal.f.find_time",
+            "description": "Common free times.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": {
+              "type": "object"
+            },
+            "annotations": {
+              "readOnlyHint": true,
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false
+            },
+            "_meta": {
+              "effect": "maybe"
+            }
+          }
+        ],
+        "_meta": {
+          "family": "cal",
+          "contract": 0
+        }
+      }
+    }
+  ]
+}

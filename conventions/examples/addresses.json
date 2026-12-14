@@ -1,0 +1,72 @@
+{
+  "form": "address",
+  "standard": "RFC 5322 addr-spec for e-mail, E.164 for telephone; plain text form (mailto:/tel: URIs only inside members that want a URI, such as JSCalendar sendTo)",
+  "valid": [
+    {
+      "input": "Alice@Example.ORG",
+      "normal": "Alice@example.org",
+      "note": "domain lowercased, local part kept"
+    },
+    {
+      "input": "MAILTO:a.b+tag@example.org",
+      "normal": "a.b+tag@example.org"
+    },
+    {
+      "input": " +41 44 123 45 67 ",
+      "normal": "+41441234567"
+    },
+    {
+      "input": "tel:+1-202-555-0100",
+      "normal": "+12025550100"
+    },
+    {
+      "input": "x@xn--bcher-kva.example",
+      "normal": "x@xn--bcher-kva.example"
+    },
+    {
+      "input": "mailto:x@example.org",
+      "normal": "x@example.org",
+      "note": "a mailto: prefix is read and dropped"
+    }
+  ],
+  "invalid": [
+    {
+      "input": "nobody",
+      "why": "no @"
+    },
+    {
+      "input": "a@localhost",
+      "why": "a domain needs a dot (RFC 5322 allows none; we refuse)"
+    },
+    {
+      "input": "a b@example.org",
+      "why": "a blank"
+    },
+    {
+      "input": "a..b@example.org",
+      "why": "two dots in a row"
+    },
+    {
+      "input": "jü@example.org",
+      "why": "not ASCII (SMTPUTF8, RFC 6531, is an open point)"
+    },
+    {
+      "input": "+0123",
+      "why": "E.164 does not start with 0"
+    },
+    {
+      "input": "+1234567890123456",
+      "why": "more than 15 digits"
+    },
+    {
+      "input": "tel:0441234567",
+      "why": "not E.164 (no +)"
+    }
+  ],
+  "notNormal": [
+    "mailto:Alice@example.org",
+    "a@EXAMPLE.org",
+    "tel:+41441234567",
+    "+41 44 123 45 67"
+  ]
+}

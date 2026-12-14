@@ -1,0 +1,59 @@
+{
+  "form": "id",
+  "standard": "RFC 9562 UUID, text form 8-4-4-4-12 hex; we mint version 7; read case-insensitively, written lowercase",
+  "valid": [
+    {
+      "text": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+      "normal": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+      "note": "version 7, as we mint"
+    },
+    {
+      "text": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      "normal": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      "note": "version 4, accepted from others"
+    },
+    {
+      "text": "01936D2A-3C4F-7A1B-9C2D-4E5F60718293",
+      "normal": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+      "note": "upper case is read, lower case is written"
+    }
+  ],
+  "invalid": [
+    {
+      "text": "00000000-0000-0000-0000-000000000000",
+      "why": "the nil UUID is not an id"
+    },
+    {
+      "text": "ffffffff-ffff-ffff-ffff-ffffffffffff",
+      "why": "the max UUID is not an id"
+    },
+    {
+      "text": "01936d2a3c4f7a1b9c2d4e5f60718293",
+      "why": "hyphens are part of the text form"
+    },
+    {
+      "text": "urn:uuid:01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+      "why": "the URN form is for JSContact uid and similar borders, not our fields"
+    },
+    {
+      "text": "{01936d2a-3c4f-7a1b-9c2d-4e5f60718293}",
+      "why": "no braces"
+    },
+    {
+      "text": "01936d2a-3c4f-7a1b-1c2d-4e5f60718293",
+      "why": "not the RFC 9562 variant"
+    },
+    {
+      "text": "01936d2a-3c4f-0a1b-9c2d-4e5f60718293",
+      "why": "version 0 does not exist"
+    },
+    {
+      "text": "booking:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "why": "the earlier invented form is withdrawn"
+    },
+    {
+      "text": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "why": "a ULID is a different form"
+    }
+  ]
+}

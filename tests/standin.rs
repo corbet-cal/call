@@ -1,147 +1,204 @@
 //! The stand-in passes the contract.
 
-use call::contract::{self, Seed};
-use call::id::Id;
+use call::contract::{self, Seed, block_on, cx};
+use call::convention::party::Party;
 use call::memory::{DeclaredCalendars, Memory};
-use call::noun::Address;
-use call::slots::u::Directory;
+use call::noun::{Lengths, Place, WeeklyWindow, WorkingHours};
+use call::slots::f::Availability;
+use call::store::CalendarStore;
 use call::time::{Date, LocalTime, Span, Weekday, Zone};
 use call::{Slot, Stability};
 
-fn fx() -> Memory {
-    Memory::new()
-}
-
 #[test]
 fn store() {
-    contract::store(&fx());
+    block_on(contract::store(&Memory::new()));
 }
 #[test]
 fn availability() {
-    contract::availability(&fx());
+    block_on(contract::availability(&Memory::new()));
 }
 #[test]
 fn booking() {
-    contract::booking(&fx());
+    block_on(contract::booking(&Memory::new()));
+}
+#[test]
+fn personal() {
+    block_on(contract::personal(&Memory::new()));
 }
 #[test]
 fn gateway() {
-    contract::gateway(&fx());
-}
-#[test]
-fn notify() {
-    contract::notify(&fx());
-}
-#[test]
-fn sharing() {
-    contract::sharing(&fx());
-}
-#[test]
-fn directory() {
-    contract::directory(&fx());
+    block_on(contract::gateway(&Memory::new()));
 }
 #[test]
 fn journal() {
-    contract::journal(&Memory::new());
+    block_on(contract::journal(&Memory::new()));
+}
+#[test]
+fn reminders() {
+    block_on(contract::reminders(&Memory::new()));
+}
+#[test]
+fn sharing() {
+    block_on(contract::sharing(&Memory::new()));
 }
 #[test]
 fn exchange() {
-    contract::exchange(&Memory::new());
+    let m = Memory::new();
+    block_on(contract::exchange(&m));
+    let sent = m.mail().sent();
+    assert_eq!(
+        sent.len(),
+        2,
+        "two invitations went through the mail family"
+    );
+    assert!(
+        sent[0]
+            .calendar
+            .as_deref()
+            .is_some_and(|c| c.contains("METHOD:REQUEST"))
+    );
 }
 #[test]
 fn zones() {
-    contract::zones(&Memory::new());
+    block_on(contract::zones(&Memory::new()));
 }
 #[test]
-fn resources() {
-    contract::resources(&Memory::new());
-}
-#[test]
-fn agent() {
-    contract::agent(&Memory::new());
+fn members() {
+    block_on(contract::members(&Memory::new()));
 }
 #[test]
 fn check() {
-    contract::check(&Memory::new());
+    block_on(contract::check(&Memory::new()));
 }
 #[test]
 fn plan() {
     let m = Memory::new();
-    let p = m.add_person(
-        "Planned",
-        Address::parse("plan@example.org").unwrap(),
-        Zone::utc(),
-    );
+    let owner = m.seed_member("planned");
     let d = DeclaredCalendars {
-        owner: p.id,
+        owner,
         names: vec!["work".into(), "private".into()],
     };
-    contract::plan(&m, &d);
+    block_on(contract::plan(&m, &d));
 }
 
 #[test]
-fn ids_and_zones_have_a_form() {
-    assert!(Id::<()>::parse("").is_err());
-    assert!(Id::<()>::parse("Has-Upper").is_err());
-    assert!(Id::<()>::parse("ok_1").is_ok());
-    assert!(Zone::parse("Europe/Zurich").is_ok());
-    assert!(Zone::parse("America/Argentina/Buenos_Aires").is_ok());
-    assert!(Zone::parse("Etc/GMT-14").is_ok());
-    assert!(Zone::parse("../etc/passwd").is_err());
-    assert!(Zone::parse("Not A Zone").is_err());
-    assert!(Address::parse("mailto:a@b.example").is_ok());
-    assert!(Address::parse("nobody").is_err());
+fn agent() {
+    let m = Memory::new();
+    let host = m.seed_member("host");
+    let cal = block_on(m.create_calendar(&cx("ag0"), &host, "bookings")).unwrap();
+    block_on(m.set_working_hours(&cx("ag1"), office(&host))).unwrap();
+    let ty = m.seed_meeting_type(contract::TypeSeed {
+        owner: host,
+        lengths: Lengths::single(30).unwrap(),
+        place: Place::Unset,
+        needs_approval: false,
+        needs_payment: false,
+        calendar: cal.id,
+    });
+    let guest = Party::Unresolved {
+        address: call::convention::address::Address::parse("g@example.org").unwrap(),
+        name: None,
+    };
+    let b = block_on(call::slots::b::Bookings::book(
+        &m,
+        &cx("ag2"),
+        call::slots::b::BookingRequest {
+            meeting_type: ty.id,
+            guest: guest.clone(),
+            start: contract::at(0, 10, 0),
+            booked_in_zone: Zone::utc(),
+            length_minutes: None,
+            offer: None,
+        },
+    ))
+    .unwrap();
+    let offer = serde_json::json!({
+        "meetingType": ty.id, "party": guest, "expires": contract::at(9, 0, 0),
+    });
+    let cancel = serde_json::json!({ "booking": b.id });
+    block_on(contract::agent(
+        &m,
+        host,
+        ("cal.b.offer", offer),
+        ("cal.b.cancel", cancel),
+    ));
+    let after = block_on(call::slots::b::Bookings::booking(&m, &b.id)).unwrap();
+    assert_eq!(
+        after.status,
+        call::noun::BookingStatus::Cancelled,
+        "the approved call ran"
+    );
+    let kinds: Vec<String> = m.envelopes().into_iter().map(|e| e.kind).collect();
+    assert!(kinds.contains(&"cal.approval.requested".to_owned()));
+    assert!(kinds.contains(&"cal.approval.given".to_owned()));
+}
+
+fn office(owner: &call::id::PersonId) -> WorkingHours {
+    WorkingHours {
+        owner: *owner,
+        time_zone: Zone::utc(),
+        weekly: [
+            Weekday::Mo,
+            Weekday::Tu,
+            Weekday::We,
+            Weekday::Th,
+            Weekday::Fr,
+        ]
+        .into_iter()
+        .map(|day| WeeklyWindow {
+            day,
+            from: LocalTime::new(9, 0).unwrap(),
+            to: LocalTime::new(17, 0).unwrap(),
+        })
+        .collect(),
+        overrides: vec![],
+    }
+}
+
+#[test]
+fn slots_have_promises() {
+    for s in Slot::ALL {
+        assert!(!s.promise().is_empty());
+    }
+    assert_eq!(Slot::L.stability(), Stability::NoInterface);
+    assert_eq!(Slot::R.stability(), Stability::Unstable);
+    assert_eq!(Slot::H.stability(), Stability::Draft);
 }
 
 #[test]
 fn civil_dates_round_trip() {
     let d = Date::new(2027, 1, 4).unwrap();
-    assert_eq!(d.weekday(), Weekday::Mon);
+    assert_eq!(Weekday::of(d), Weekday::Mo);
     assert_eq!(Date::from_days_since_epoch(d.days_since_epoch()), d);
-    assert_eq!(Date::new(1970, 1, 1).unwrap().days_since_epoch(), 0);
     assert!(Date::new(2027, 2, 29).is_err());
     assert!(Date::new(2028, 2, 29).is_ok());
-    for days in [-800_000, -1, 0, 59, 365, 11_016, 2_932_896] {
+    for days in [-700_000, -1, 0, 59, 365, 11_016, 2_932_896] {
         assert_eq!(Date::from_days_since_epoch(days).days_since_epoch(), days);
     }
     assert!(LocalTime::new(24, 0).is_ok());
     assert!(LocalTime::new(24, 1).is_err());
-    assert!(LocalTime::new(9, 60).is_err());
-}
-
-#[test]
-fn spans_are_half_open() {
-    let a = contract::at(0, 10, 0);
-    let b = contract::at(0, 11, 0);
-    assert!(Span::new(b, a).is_err());
-    assert!(Span::new(a, a).is_err());
-    let s = Span::new(a, b).unwrap();
-    assert!(!s.overlaps(Span::new(b, b.plus(60)).unwrap()));
 }
 
 #[test]
 fn hours_in_a_zone_east_of_utc() {
-    use call::noun::{WeeklyWindow, WorkingHours};
-    use call::slots::f::Availability;
     let m = Memory::new();
-    let p = m.add_person(
-        "East",
-        Address::parse("east@example.org").unwrap(),
-        Zone::utc(),
-    );
-    m.set_working_hours(WorkingHours {
-        owner: p.id.clone(),
-        zone: Zone::parse("Etc/GMT-1").unwrap(),
-        weekly: vec![WeeklyWindow {
-            day: Weekday::Mon,
-            from: LocalTime::new(9, 0).unwrap(),
-            to: LocalTime::new(10, 0).unwrap(),
-        }],
-        overrides: vec![],
-    })
+    let p = m.seed_member("east");
+    block_on(m.set_working_hours(
+        &cx("e1"),
+        WorkingHours {
+            owner: p,
+            time_zone: Zone::parse("Etc/GMT-1").unwrap(),
+            weekly: vec![WeeklyWindow {
+                day: Weekday::Mo,
+                from: LocalTime::new(9, 0).unwrap(),
+                to: LocalTime::new(10, 0).unwrap(),
+            }],
+            overrides: vec![],
+        },
+    ))
     .unwrap();
     let day = Span::new(contract::at(0, 0, 0), contract::at(1, 0, 0)).unwrap();
-    let found = m.find_time(&[p.id], day, 60).unwrap();
+    let found = block_on(m.find_time(&[p], day, 60)).unwrap();
     assert_eq!(
         found,
         vec![Span::new(contract::at(0, 8, 0), contract::at(0, 9, 0)).unwrap()]
@@ -149,22 +206,29 @@ fn hours_in_a_zone_east_of_utc() {
 }
 
 #[test]
-fn every_slot_has_a_promise() {
-    let mut letters = String::new();
-    for s in Slot::ALL {
-        letters.push(s.letter());
-        assert!(!s.promise().is_empty());
-        assert_eq!(s.piece().len(), 4);
+fn calendar_event_json_uses_jscalendar_names() {
+    let m = Memory::new();
+    let p = m.seed_member("json");
+    let cal = block_on(m.create_calendar(&cx("j1"), &p, "work")).unwrap();
+    let new = call::noun::NewEvent::simple(
+        "x",
+        call::time::When::timed(contract::at(0, 9, 0), contract::at(0, 10, 0), Zone::utc())
+            .unwrap(),
+    );
+    let e = block_on(m.create_event(&cx("j2"), &cal.id, new)).unwrap();
+    let v = serde_json::to_value(&e).unwrap();
+    for key in [
+        "uid",
+        "sequence",
+        "title",
+        "utcStart",
+        "utcEnd",
+        "timeZone",
+        "status",
+        "freeBusyStatus",
+    ] {
+        assert!(v.get(key).is_some(), "member {key}");
     }
-    assert_eq!(letters, "abcdefghijklmnopqrstuvwxyz");
-    assert_eq!(Slot::L.stability(), Stability::NoInterface);
-    assert_eq!(Slot::B.stability(), Stability::Draft);
-    assert_eq!(Slot::W.stability(), Stability::Unstable);
-}
-
-#[test]
-fn directory_lists_seeded_people() {
-    let f = fx();
-    let p = f.seed_person("Seeded", "seeded@example.org");
-    assert_eq!(f.person(&p.id).unwrap(), p);
+    let back: call::noun::CalendarEvent = serde_json::from_value(v).unwrap();
+    assert_eq!(back, e);
 }

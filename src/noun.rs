@@ -1,77 +1,57 @@
 //! The nouns of the calendar family.
 //!
-//! Each noun names the standard that carries it. Where a standard carries a
-//! concept, the noun maps onto it without loss; fields we are not sure of are
-//! left out on purpose (the design document lists them as open points).
+//! Each noun names the standard that carries it. JSON member names follow
+//! JSCalendar (RFC 8984) and JMAP for Calendars wherever they have one;
+//! the rest are ours and camelCase like them.
+//!
+//! The calendar has no Person noun: a person belongs to the relationships
+//! family. Nouns hold a [`PersonId`] (our members, hosts, owners) or a
+//! [`Party`] (anyone who takes part). Party fields are other people's
+//! personal data: they are never copied into change events, and
+//! [`crate::store::PersonalData::erase`] removes them by person or address
+//! (an erased party reads as `None`).
 
+use crate::Result;
+use crate::convention::address::Address;
+use crate::convention::agent::Refusal;
+use crate::convention::id::AnyId;
+use crate::convention::party::Party;
 use crate::id::*;
-use crate::time::{Date, Instant, LocalTime, Span, Weekday, When, Zone, ZonedTime};
-use crate::{Error, Result};
-
-/// A calendar user address: an e-mail address, the form iCalendar writes as
-/// `mailto:` in `ORGANIZER` and `ATTENDEE` (RFC 5545 `CAL-ADDRESS`).
-/// Stored without the `mailto:` prefix, compared as given.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Address(String);
-
-impl Address {
-    pub fn parse(s: &str) -> Result<Self> {
-        let s = s.strip_prefix("mailto:").unwrap_or(s);
-        match s.split_once('@') {
-            Some((local, domain))
-                if !local.is_empty()
-                    && !domain.is_empty()
-                    && !domain.contains('@')
-                    && !s.contains(char::is_whitespace) =>
-            {
-                Ok(Address(s.to_owned()))
-            }
-            _ => Err(Error::Invalid(format!("calendar address {s:?}"))),
-        }
-    }
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-/// A person who owns calendars. JMAP: a `Principal` of type `individual`;
-/// iCalendar: the `ORGANIZER` or `ATTENDEE` address.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Person {
-    pub id: PersonId,
-    pub name: String,
-    pub address: Address,
-    /// The zone the person lives in; the default for their hours and views.
-    pub zone: Zone,
-}
+use crate::time::{Date, Instant, LocalTime, Span, Weekday, When, Zone};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// A calendar: a named collection of events owned by one person.
 /// CalDAV: a calendar collection; JMAP: `Calendar`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Calendar {
     pub id: CalendarId,
     pub owner: PersonId,
     pub name: String,
 }
 
-/// iCalendar `STATUS` of an event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// JSCalendar `status` of an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum EventStatus {
     Tentative,
     Confirmed,
     Cancelled,
 }
 
-/// iCalendar `TRANSP`: whether the event makes its owner busy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Transparency {
+/// JSCalendar `freeBusyStatus`: whether the event makes its owner busy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FreeBusyStatus {
     Busy,
     Free,
 }
 
-/// iCalendar `PARTSTAT` for events.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PartStat {
+/// JSCalendar `participationStatus` (iCalendar `PARTSTAT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ParticipationStatus {
     NeedsAction,
     Accepted,
     Declined,
@@ -79,68 +59,167 @@ pub enum PartStat {
     Delegated,
 }
 
-/// iCalendar `CUTYPE`: what kind of calendar user takes part.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum UserKind {
+/// JSCalendar participant `kind` (iCalendar `CUTYPE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ParticipantKind {
     Individual,
     Group,
-    Room,
+    Location,
     Resource,
-    Unknown,
 }
 
-/// One participant of an event (iCalendar `ATTENDEE`, JMAP `Participant`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where scheduling messages for a participant go. JSON: the JSCalendar
+/// `sendTo` map, `{"imip": "mailto:..."}` or `{"other": "tel:..."}`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(
+    try_from = "BTreeMap<String, String>",
+    into = "BTreeMap<String, String>"
+)]
+pub struct SendTo(pub Address);
+
+impl From<SendTo> for BTreeMap<String, String> {
+    fn from(s: SendTo) -> Self {
+        let key = if s.0.is_email() { "imip" } else { "other" };
+        BTreeMap::from([(key.to_owned(), s.0.uri())])
+    }
+}
+
+impl TryFrom<BTreeMap<String, String>> for SendTo {
+    type Error = Refusal;
+    fn try_from(m: BTreeMap<String, String>) -> Result<Self> {
+        let mut it = m.into_iter();
+        let bad = || Refusal::invalid("sendTo holds one URI: imip for mailto:, other for tel:");
+        match (it.next(), it.next()) {
+            (Some((k, uri)), None) => {
+                let a = Address::parse(&uri)?;
+                let scheme_ok = if a.is_email() {
+                    k == "imip" && uri.starts_with("mailto:")
+                } else {
+                    k == "other" && uri.starts_with("tel:")
+                };
+                if scheme_ok && a.uri() == uri {
+                    Ok(SendTo(a))
+                } else {
+                    Err(bad())
+                }
+            }
+            _ => Err(bad()),
+        }
+    }
+}
+
+/// One participant of an event (JSCalendar `Participant`, iCalendar
+/// `ATTENDEE`). The address is what the standard schedules by; the party
+/// says who it is to us. For an unresolved party both carry the same
+/// address.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Participant {
-    pub address: Address,
-    pub name: Option<String>,
-    pub kind: UserKind,
-    pub status: PartStat,
+    pub party: Party,
+    pub send_to: SendTo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ParticipantKind>,
+    pub participation_status: ParticipationStatus,
 }
 
-/// An RFC 5545 `RRULE` value, kept verbatim so nothing is lost on the way
-/// through. Expanding it is not this crate's job (open point).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct RecurrenceRule(pub String);
+/// JSCalendar `frequency`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Frequency {
+    Yearly,
+    Monthly,
+    Weekly,
+    Daily,
+    Hourly,
+    Minutely,
+    Secondly,
+}
 
-/// An event in a calendar (iCalendar `VEVENT`, JMAP `CalendarEvent`).
+/// JSCalendar `NDay`: a weekday, optionally its n-th in the period.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NDay {
+    pub day: Weekday,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nth_of_period: Option<i32>,
+}
+
+/// A JSCalendar `RecurrenceRule` (RFC 8984 section 4.3.3), the members
+/// used in practice. Kept as data: expanding it is the store's job, not
+/// this crate's. `until` is a JSCalendar `LocalDateTime` text.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecurrenceRule {
+    pub frequency: Frequency,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_day: Vec<NDay>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_month_day: Vec<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_month: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+}
+
+/// An entry in a calendar (iCalendar `VEVENT`, JSCalendar `Event`, JMAP
+/// `CalendarEvent`).
 ///
 /// Invariants: `uid` is non-empty and unique within its calendar;
 /// `sequence` only grows (iTIP); `when` is valid by construction.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Event {
-    pub id: EventId,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarEvent {
+    pub id: CalendarEventId,
+    /// JMAP `calendarIds` holds a set; ours is one calendar.
     pub calendar: CalendarId,
-    /// iCalendar `UID`: the id the standards use across systems. It is not
-    /// our id; invitations and copies are matched on it.
+    /// iCalendar `UID` / JSCalendar `uid`: the standards' id across
+    /// systems, not ours. Invitations and copies are matched on it.
     pub uid: String,
-    /// iCalendar `SEQUENCE`.
     pub sequence: u32,
     pub title: String,
+    #[serde(flatten)]
     pub when: When,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub status: EventStatus,
-    pub transparency: Transparency,
-    pub organizer: Option<Address>,
+    pub free_busy_status: FreeBusyStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organizer: Option<Participant>,
+    #[serde(default)]
     pub participants: Vec<Participant>,
-    pub recurrence: Option<RecurrenceRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recurrence_rules: Vec<RecurrenceRule>,
 }
 
 /// What a caller gives to create an event; the store assigns the id, the
 /// sequence (0) and, if absent, the uid.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NewEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<String>,
     pub title: String,
+    #[serde(flatten)]
     pub when: When,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub status: EventStatus,
-    pub transparency: Transparency,
-    pub organizer: Option<Address>,
+    pub free_busy_status: FreeBusyStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organizer: Option<Participant>,
+    #[serde(default)]
     pub participants: Vec<Participant>,
-    pub recurrence: Option<RecurrenceRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recurrence_rules: Vec<RecurrenceRule>,
 }
 
 impl NewEvent {
@@ -153,17 +232,17 @@ impl NewEvent {
             location: None,
             description: None,
             status: EventStatus::Confirmed,
-            transparency: Transparency::Busy,
+            free_busy_status: FreeBusyStatus::Busy,
             organizer: None,
             participants: Vec::new(),
-            recurrence: None,
+            recurrence_rules: Vec::new(),
         }
     }
 }
 
 /// Busy time of one person in a window (iCalendar `VFREEBUSY`).
 /// Invariant: `busy` is sorted, merged and inside `window`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FreeBusy {
     pub owner: PersonId,
     pub window: Span,
@@ -172,52 +251,77 @@ pub struct FreeBusy {
 
 /// A recurring weekly window of work (iCalendar `VAVAILABILITY`, RFC 7953,
 /// an `AVAILABLE` component with a weekly rule). Invariant: `from < to`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeeklyWindow {
     pub day: Weekday,
     pub from: LocalTime,
     pub to: LocalTime,
 }
 
-/// The windows of one date that replace the weekly ones; empty = not
-/// working that day.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DateOverride {
-    pub date: Date,
-    pub windows: Vec<(LocalTime, LocalTime)>,
+/// A window of one day.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DayWindow {
+    pub from: LocalTime,
+    pub to: LocalTime,
 }
 
-/// When a person can be booked, in their zone.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The windows of one date that replace the weekly ones; empty = not
+/// working that day.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DateOverride {
+    pub date: Date,
+    pub windows: Vec<DayWindow>,
+}
+
+/// When a person can be booked, in a zone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkingHours {
     pub owner: PersonId,
-    pub zone: Zone,
+    pub time_zone: Zone,
     pub weekly: Vec<WeeklyWindow>,
     pub overrides: Vec<DateOverride>,
 }
 
-/// Where a meeting happens (iCalendar `LOCATION`, or a link: JMAP
-/// `virtualLocations`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where a meeting happens.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Place {
     /// Nothing given.
     Unset,
-    /// A place in the world, as text.
+    /// A place in the world, as text (JSCalendar `locations`).
     Address(String),
-    /// A fixed link.
+    /// A fixed link (JSCalendar `virtualLocations`).
     Link(String),
-    /// A link made per booking by a place provider at confirmation
-    /// (today: the meeting service of the studio family). A confirmed
-    /// booking never keeps this value: it becomes a `Link`.
+    /// A meeting session another family opened for this booking: its id
+    /// in that family and the link to join.
+    Session { session: AnyId, link: String },
+    /// Made per booking by a [`crate::slots::b::PlaceProvider`] at
+    /// confirmation. A confirmed booking never keeps this value.
     Generated,
 }
 
 /// The lengths a meeting type offers, in minutes. Invariant: every length
-/// is 1 to 1440, no length twice, the default is one of them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// is 1 to 1440, no length twice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "LengthsWire")]
 pub struct Lengths {
     default: u32,
     others: Vec<u32>,
+}
+
+#[derive(Deserialize)]
+struct LengthsWire {
+    default: u32,
+    #[serde(default)]
+    others: Vec<u32>,
+}
+
+impl TryFrom<LengthsWire> for Lengths {
+    type Error = Refusal;
+    fn try_from(w: LengthsWire) -> Result<Self> {
+        Lengths::new(w.default, &w.others)
+    }
 }
 
 impl Lengths {
@@ -225,12 +329,12 @@ impl Lengths {
         let mut all = vec![default];
         for &m in others {
             if all.contains(&m) {
-                return Err(Error::Invalid(format!("length {m} given twice")));
+                return Err(Refusal::invalid(format!("length {m} given twice")));
             }
             all.push(m);
         }
         if all.iter().any(|&m| m == 0 || m > 1440) {
-            return Err(Error::Invalid("a length is 1 to 1440 minutes".into()));
+            return Err(Refusal::invalid("a length is 1 to 1440 minutes"));
         }
         Ok(Lengths {
             default,
@@ -246,45 +350,51 @@ impl Lengths {
     pub fn offers(&self, minutes: u32) -> bool {
         self.default == minutes || self.others.contains(&minutes)
     }
-    pub fn all(&self) -> Vec<u32> {
-        let mut v = vec![self.default];
-        v.extend(&self.others);
-        v
-    }
 }
 
-/// A kind of meeting a person offers for booking. No standard carries it;
-/// it is the booking world's own noun (calrs: event type).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A kind of meeting a person offers for booking. No standard carries it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MeetingType {
     pub id: MeetingTypeId,
     pub owner: PersonId,
     pub title: String,
     pub lengths: Lengths,
     pub place: Place,
-    /// The host must confirm each booking (else it is confirmed at once).
+    /// The host confirms each booking.
     pub needs_approval: bool,
+    /// The guest pays before the booking is confirmed (the price is the
+    /// money family's).
+    pub needs_payment: bool,
     /// The calendar a confirmed booking is written into.
     pub calendar: CalendarId,
 }
 
-/// The person who books from outside.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Guest {
-    pub name: String,
-    pub address: Address,
-    pub zone: Zone,
+/// A personal booking link for a known party, so that a booking can be
+/// traced to what offered it (a mail, an agent's reply). No standard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Offer {
+    pub id: OfferId,
+    pub meeting_type: MeetingTypeId,
+    /// Personal; `None` after erasure.
+    pub party: Option<Party>,
+    pub expires: Instant,
+    /// The booking made through it; an offer is used once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_by: Option<BookingId>,
 }
 
 /// Where a booking stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum BookingStatus {
-    /// Waits for the host; holds its time.
+    /// Waits for the host or for payment; holds its time.
     Requested,
     /// Holds its time; its event is in the host's calendar.
     Confirmed,
     Declined,
-    /// A request nobody answered in time.
+    /// A request nobody answered in time (the core's timer).
     Expired,
     Cancelled,
 }
@@ -296,33 +406,46 @@ impl BookingStatus {
     }
 }
 
-/// A booking of a meeting type by a guest. Not a standard noun; the event it
-/// produces is an iCalendar `VEVENT`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A guest's booking of a meeting type. Not a standard noun; the event it
+/// produces is a `VEVENT`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Booking {
     pub id: BookingId,
     pub meeting_type: MeetingTypeId,
     pub host: PersonId,
-    pub guest: Guest,
-    pub start: ZonedTime,
+    /// Personal; `None` after erasure.
+    pub guest: Option<Party>,
+    /// The zone the guest booked in (shown to them in it).
+    pub booked_in_zone: Zone,
+    pub start: Instant,
     /// One of the meeting type's lengths.
     pub length_minutes: u32,
     pub status: BookingStatus,
     pub place: Place,
     /// The event in the host's calendar, once confirmed.
-    pub event: Option<EventId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<CalendarEventId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<OfferId>,
+    /// The money family's id of the payment, once one is asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment: Option<AnyId>,
 }
 
 impl Booking {
     pub fn span(&self) -> Span {
-        let start = self.start.at;
-        Span::new(start, start.plus(i64::from(self.length_minutes) * 60))
-            .expect("lengths are at least one minute")
+        Span::new(
+            self.start,
+            self.start.plus_minutes(i64::from(self.length_minutes)),
+        )
+        .expect("lengths are at least one minute")
     }
 }
 
 /// The iTIP method of a scheduling message (RFC 5546).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Method {
     Publish,
     Request,
@@ -334,9 +457,10 @@ pub enum Method {
     DeclineCounter,
 }
 
-/// A scheduling message about one event, to or from other calendar users
-/// (iTIP, RFC 5546; carried by mail per iMIP, RFC 6047).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A scheduling message about one event (iTIP, RFC 5546), carried by a mail
+/// of the mail family (iMIP, RFC 6047).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Invitation {
     pub id: InvitationId,
     pub method: Method,
@@ -346,56 +470,40 @@ pub struct Invitation {
     pub sequence: u32,
     pub from: Address,
     pub to: Vec<Address>,
-    /// For `Reply`: the sender's answer.
-    pub reply: Option<PartStat>,
+    /// For `reply`: the sender's answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<ParticipationStatus>,
+    /// The mail that carried it: its RFC 5322 `Message-Id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried_by: Option<crate::convention::external::External>,
 }
 
 /// When a reminder fires (iCalendar `VALARM` `TRIGGER`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Trigger {
-    /// Seconds before the event starts.
+    /// Minutes before the event starts.
     BeforeStart(u32),
     /// At a fixed instant.
     At(Instant),
 }
 
-/// How a reminder reaches the person (iCalendar `ACTION`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ReminderAction {
-    Display,
-    Email,
-}
-
-/// A reminder of an event (iCalendar `VALARM`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A reminder of an event (iCalendar `VALARM`, JSCalendar `alerts`). It is
+/// delivered by the mail family's send operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Reminder {
     pub id: ReminderId,
-    pub event: EventId,
+    pub event: CalendarEventId,
     pub trigger: Trigger,
-    pub action: ReminderAction,
-    pub to: Address,
-}
-
-/// iCalendar `CUTYPE` `ROOM` or `RESOURCE`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ResourceKind {
-    Room,
-    Equipment,
-}
-
-/// A room or a piece of equipment: a calendar user that can be invited
-/// and booked (JMAP `Principal` of type `location` or `resource`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Resource {
-    pub id: ResourceId,
-    pub name: String,
-    pub kind: ResourceKind,
-    pub address: Address,
+    /// Personal; `None` after erasure.
+    pub to: Option<Party>,
 }
 
 /// What a person may do with a calendar shared to them (JMAP calendar
 /// `shareWith` rights; CalDAV ACL privileges).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Access {
     /// See busy times only.
     FreeBusy,
@@ -407,8 +515,8 @@ pub enum Access {
 }
 
 /// One person's access to one calendar.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Grant {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Share {
     pub calendar: CalendarId,
     pub person: PersonId,
     pub access: Access,

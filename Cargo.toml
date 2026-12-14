@@ -1,11 +1,16 @@
 [package]
 name = "call"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "The calendar family's contract: nouns, slot interfaces, change events, an in-memory stand-in and contract tests"
+description = "The calendar family's contract: the house convention, nouns, slot interfaces, change events, an in-memory stand-in and contract tests"
 license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
 publish = false
 
 [dependencies]
+# The wire format of the contract is JSON (envelopes, agent operations).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Our ids are 128 random bits from the operating system's generator.
+getrandom = "0.4"
 
 [workspace]

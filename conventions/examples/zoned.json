@@ -1,0 +1,43 @@
+{
+  "form": "zoned time",
+  "standard": "RFC 9557 (RFC 3339 with a time zone suffix), IANA zone names; written <instant>Z[<zone>]",
+  "valid": [
+    {
+      "text": "2027-01-04T09:00:00.000Z[Europe/Zurich]",
+      "unixMs": 1799053200000,
+      "zone": "Europe/Zurich",
+      "normal": "2027-01-04T09:00:00.000Z[Europe/Zurich]"
+    },
+    {
+      "text": "2027-01-04T10:00:00+01:00[Europe/Zurich]",
+      "unixMs": 1799053200000,
+      "zone": "Europe/Zurich",
+      "normal": "2027-01-04T09:00:00.000Z[Europe/Zurich]"
+    },
+    {
+      "text": "2027-01-04T09:00:00Z[!America/Argentina/Buenos_Aires]",
+      "unixMs": 1799053200000,
+      "zone": "America/Argentina/Buenos_Aires",
+      "normal": "2027-01-04T09:00:00.000Z[America/Argentina/Buenos_Aires]",
+      "note": "critical flag read and dropped"
+    }
+  ],
+  "invalid": [
+    {
+      "text": "2027-01-04T09:00:00Z",
+      "why": "no zone"
+    },
+    {
+      "text": "2027-01-04T09:00:00Z[+01:00]",
+      "why": "an offset is not a zone name"
+    },
+    {
+      "text": "2027-01-04T09:00:00Z[Europe/Zurich][u-ca=hebrew]",
+      "why": "other suffix tags are refused"
+    },
+    {
+      "text": "2027-01-04T09:00:00Z[../etc/passwd]",
+      "why": "not a zone name"
+    }
+  ]
+}

@@ -1,0 +1,325 @@
+{
+  "form": "event envelope",
+  "standard": "CloudEvents 1.0, JSON event format",
+  "extensions": {
+    "causationid": "ours: id of the event this reacted to",
+    "origin": "ours: outside stimulus <system>/<kind>/<value>, instead of causationid",
+    "correlationid": "ours: the process run",
+    "actor": "ours: person/<uuid> | agent/<uuid>/<name> | rule/<family>.<slot>.<rule> | outside/<system>/<kind>/<value>",
+    "contract": "ours: the emitting family's contract major version"
+  },
+  "ours": [
+    "id and subject are UUIDs",
+    "type is <family>.<noun>.<past verb>",
+    "source is /<family>/<slot>[/<adapter>]",
+    "data is a JSON object of ids and state"
+  ],
+  "valid": [
+    {
+      "specversion": "1.0",
+      "id": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+      "source": "/cal/b/standin",
+      "type": "cal.booking.confirmed",
+      "subject": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+      "time": "2027-01-04T09:00:00.000Z",
+      "datacontenttype": "application/json",
+      "causationid": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c",
+      "correlationid": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      "actor": "rule/cal.b.paid",
+      "contract": 0,
+      "data": {
+        "booking": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+        "status": "confirmed"
+      }
+    },
+    {
+      "specversion": "1.0",
+      "id": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c",
+      "source": "/cal/b",
+      "type": "cal.booking.requested",
+      "subject": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+      "time": "2027-01-04T08:00:00.000Z",
+      "origin": "web/request/7f3a",
+      "actor": "outside/web/visitor/7f3a",
+      "contract": 0,
+      "data": {
+        "booking": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293"
+      }
+    },
+    {
+      "specversion": "1.0",
+      "id": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+      "source": "/cal/b/standin",
+      "type": "cal.booking.confirmed",
+      "subject": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+      "time": "2027-01-04T09:00:00.000Z",
+      "datacontenttype": "application/json",
+      "causationid": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c",
+      "correlationid": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      "actor": "agent/f47ac10b-58cc-4372-a567-0e02b2c3d479/scheduler",
+      "contract": 0,
+      "data": {
+        "booking": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+        "status": "confirmed"
+      }
+    },
+    {
+      "specversion": "1.0",
+      "id": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+      "source": "/cal/b/standin",
+      "type": "cal.booking.confirmed",
+      "subject": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+      "time": "2027-01-04T09:00:00.000Z",
+      "datacontenttype": "application/json",
+      "causationid": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c",
+      "actor": "person/f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      "contract": 0,
+      "data": {
+        "booking": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+        "status": "confirmed"
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "why": "specversion",
+      "event": {
+        "specversion": "0.3",
+        "id": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+        "source": "/cal/b/standin",
+        "type": "cal.booking.confirmed",
+        "subject": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+        "time": "2027-01-04T09:00:00.000Z",
+        "datacontenttype": "application/json",
+        "causationid": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c",
+        "correlationid": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+        "actor": "rule/cal.b.paid",
+        "contract": 0,
+        "data": {
+          "booking": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+          "status": "confirmed"
+        }
+      }
+    },
+    {
+      "why": "both causationid and origin",
+      "event": {
+        "specversion": "1.0",
+        "id": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+        "source": "/cal/b/standin",
+        "type": "cal.booking.confirmed",
+        "subject": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+        "time": "2027-01-04T09:00:00.000Z",
+        "datacontenttype": "application/json",
+        "causationid": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c",
+        "correlationid": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+        "actor": "rule/cal.b.paid",
+        "contract": 0,
+        "data": {
+          "booking": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+          "status": "confirmed"
+        },
+        "origin": "web/request/1"
+      }
+    },
+    {
+      "why": "neither causationid nor origin",
+      "event": {
+        "specversion": "1.0",
+        "id": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+        "source": "/cal/b/standin",
+        "type": "cal.booking.confirmed",
+        "subject": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+        "time": "2027-01-04T09:00:00.000Z",
+        "datacontenttype": "application/json",
+        "correlationid": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+        "actor": "rule/cal.b.paid",
+        "contract": 0,
+        "data": {
+          "booking": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+          "status": "confirmed"
+        }
+      }
+    },
+    {
+      "why": "type not <family>.<noun>.<verb>",
+      "event": {
+        "specversion": "1.0",
+        "id": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+        "source": "/cal/b/standin",
+        "type": "booking.confirmed",
+        "subject": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+        "time": "2027-01-04T09:00:00.000Z",
+        "datacontenttype": "application/json",
+        "causationid": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c",
+        "correlationid": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+        "actor": "rule/cal.b.paid",
+        "contract": 0,
+        "data": {
+          "booking": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+          "status": "confirmed"
+        }
+      }
+    },
+    {
+      "why": "type family differs from source",
+      "event": {
+        "specversion": "1.0",
+        "id": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+        "source": "/cml/t",
+        "type": "cal.booking.confirmed",
+        "subject": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+        "time": "2027-01-04T09:00:00.000Z",
+        "datacontenttype": "application/json",
+        "causationid": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c",
+        "correlationid": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+        "actor": "rule/cal.b.paid",
+        "contract": 0,
+        "data": {
+          "booking": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+          "status": "confirmed"
+        }
+      }
+    },
+    {
+      "why": "source not /<family>/<slot>",
+      "event": {
+        "specversion": "1.0",
+        "id": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+        "source": "https://example.org/cal",
+        "type": "cal.booking.confirmed",
+        "subject": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+        "time": "2027-01-04T09:00:00.000Z",
+        "datacontenttype": "application/json",
+        "causationid": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c",
+        "correlationid": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+        "actor": "rule/cal.b.paid",
+        "contract": 0,
+        "data": {
+          "booking": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+          "status": "confirmed"
+        }
+      }
+    },
+    {
+      "why": "id not a UUID (CloudEvents allows any string; we do not)",
+      "event": {
+        "specversion": "1.0",
+        "id": "42",
+        "source": "/cal/b/standin",
+        "type": "cal.booking.confirmed",
+        "subject": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+        "time": "2027-01-04T09:00:00.000Z",
+        "datacontenttype": "application/json",
+        "causationid": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c",
+        "correlationid": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+        "actor": "rule/cal.b.paid",
+        "contract": 0,
+        "data": {
+          "booking": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+          "status": "confirmed"
+        }
+      }
+    },
+    {
+      "why": "data not an object",
+      "event": {
+        "specversion": "1.0",
+        "id": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+        "source": "/cal/b/standin",
+        "type": "cal.booking.confirmed",
+        "subject": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+        "time": "2027-01-04T09:00:00.000Z",
+        "datacontenttype": "application/json",
+        "causationid": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c",
+        "correlationid": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+        "actor": "rule/cal.b.paid",
+        "contract": 0,
+        "data": [
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "why": "actor rule not an operation name",
+      "event": {
+        "specversion": "1.0",
+        "id": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+        "source": "/cal/b/standin",
+        "type": "cal.booking.confirmed",
+        "subject": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+        "time": "2027-01-04T09:00:00.000Z",
+        "datacontenttype": "application/json",
+        "causationid": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c",
+        "correlationid": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+        "actor": "rule/paid",
+        "contract": 0,
+        "data": {
+          "booking": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+          "status": "confirmed"
+        }
+      }
+    },
+    {
+      "why": "causes itself",
+      "event": {
+        "specversion": "1.0",
+        "id": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+        "source": "/cal/b/standin",
+        "type": "cal.booking.confirmed",
+        "subject": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+        "time": "2027-01-04T09:00:00.000Z",
+        "datacontenttype": "application/json",
+        "causationid": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+        "correlationid": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+        "actor": "rule/cal.b.paid",
+        "contract": 0,
+        "data": {
+          "booking": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+          "status": "confirmed"
+        }
+      }
+    },
+    {
+      "why": "time not RFC 3339",
+      "event": {
+        "specversion": "1.0",
+        "id": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+        "source": "/cal/b/standin",
+        "type": "cal.booking.confirmed",
+        "subject": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+        "time": "yesterday",
+        "datacontenttype": "application/json",
+        "causationid": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c",
+        "correlationid": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+        "actor": "rule/cal.b.paid",
+        "contract": 0,
+        "data": {
+          "booking": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+          "status": "confirmed"
+        }
+      }
+    },
+    {
+      "why": "datacontenttype not JSON",
+      "event": {
+        "specversion": "1.0",
+        "id": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b",
+        "source": "/cal/b/standin",
+        "type": "cal.booking.confirmed",
+        "subject": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+        "time": "2027-01-04T09:00:00.000Z",
+        "datacontenttype": "text/plain",
+        "causationid": "0193a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2c",
+        "correlationid": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+        "actor": "rule/cal.b.paid",
+        "contract": 0,
+        "data": {
+          "booking": "01936d2a-3c4f-7a1b-9c2d-4e5f60718293",
+          "status": "confirmed"
+        }
+      }
+    }
+  ]
+}
