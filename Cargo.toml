@@ -1,0 +1,11 @@
+[package]
+name = "call"
+version = "0.1.0"
+edition = "2024"
+description = "The calendar family's contract: nouns, slot interfaces, change events, an in-memory stand-in and contract tests"
+license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
+publish = false
+
+[dependencies]
+
+[workspace]
